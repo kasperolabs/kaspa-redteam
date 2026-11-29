@@ -5,3 +5,8 @@ corpus-private/
 # Run output
 out/
 *.writeback.json
+out*/
+# Worker runs and state (rebuilt on the box)
+worker/runs/
+worker/state.json
+/queue*.json

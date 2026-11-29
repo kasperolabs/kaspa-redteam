@@ -7,16 +7,44 @@
 //! it ends. Uploaded contracts are never kept, logged or sent anywhere. With
 //! `--usage-log` the server appends one line per scan (time, an anonymous
 //! visitor tag, the file names, the verdict); never the code.
+//!
+//! Limits (Nov 28, 2026, after a day-long probe of Kaspero Labs): every endpoint
+//! that starts a child process takes a permit first. One per visitor at a time,
+//! at most PER_NET_RUNNING per network (/24 or /64), a cap per network per
+//! WINDOW, and a cap overall. The visitor's address comes only from the
+//! X-Real-IP header our own nginx sets; X-Forwarded-For is ignored.
+//! Visitors see only messages written for them; anything else is logged with a
+//! short reference and answered with a fixed text.
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// A message written for the visitor. Every other error is internal: logged, not shown.
+#[derive(Debug)]
+struct Shown(String);
+impl std::fmt::Display for Shown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Shown {}
+fn shown(m: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(Shown(m.into()))
+}
+/// `bail!` for messages the visitor may read.
+macro_rules! refuse {
+    ($($t:tt)*) => {
+        return Err(shown(format!($($t)*)))
+    };
+}
 
 const PAGE: &str = include_str!("web/index.html");
 /// Link-preview card (Open Graph / X), 1200x630.
@@ -87,6 +115,16 @@ const MAX_SOURCE: usize = 256 * 1024;
 const MAX_FILES: usize = 8;
 const MAX_ARGS: usize = 32;
 const MAX_TXIDS: usize = 20;
+/// Requests being handled at once; more are answered "busy" without a thread.
+const MAX_INFLIGHT: usize = 64;
+/// Constructor reads (a compile each) that may run at once.
+const PARAMS_JOBS: usize = 4;
+/// Child processes of one kind one network may have running at once.
+const PER_NET_RUNNING: usize = 2;
+/// The window the per-network counts cover.
+const WINDOW: Duration = Duration::from_secs(600);
+const SCANS_PER_NET: usize = 30;
+const PARAMS_PER_NET: usize = 120;
 
 pub struct ServeOptions {
     pub bind: String,
@@ -105,11 +143,104 @@ pub struct ServeOptions {
 
 struct Shared {
     opts: ServeOptions,
-    running: Mutex<Vec<IpAddr>>,
+    limits: Mutex<Limits>,
+    inflight: AtomicUsize,
     counter: AtomicU64,
     exe: PathBuf,
     /// Salts the visitor tag; lives only in memory, so tags cannot be linked across restarts.
     salt: std::collections::hash_map::RandomState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Kind {
+    Scan,
+    Params,
+}
+
+#[derive(Default)]
+struct Limits {
+    /// Child processes running now: who asked, and what for.
+    running: Vec<(IpAddr, Kind)>,
+    /// Start times inside WINDOW, per network and kind.
+    recent: HashMap<(IpAddr, Kind), VecDeque<Instant>>,
+}
+
+fn lock(s: &Shared) -> MutexGuard<'_, Limits> {
+    s.limits.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The network an address belongs to: its /24 for IPv4, its /64 for IPv6.
+fn net_of(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            IpAddr::from([o[0], o[1], o[2], 0])
+        }
+        IpAddr::V6(v) => {
+            let g = v.segments();
+            IpAddr::from([g[0], g[1], g[2], g[3], 0, 0, 0, 0])
+        }
+    }
+}
+
+/// Held while a child process runs; dropping it frees the slot, even on a panic.
+struct Permit<'a> {
+    s: &'a Shared,
+    ip: IpAddr,
+    kind: Kind,
+}
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        let mut l = lock(self.s);
+        if let Some(i) = l.running.iter().position(|x| *x == (self.ip, self.kind)) {
+            l.running.swap_remove(i);
+        }
+    }
+}
+
+/// A slot for one child process, or the status and message to refuse with.
+fn admit(s: &Shared, ip: IpAddr, kind: Kind) -> std::result::Result<Permit<'_>, (u16, &'static str)> {
+    let (cap, per_window) = match kind {
+        Kind::Scan => (s.opts.jobs, SCANS_PER_NET),
+        Kind::Params => (PARAMS_JOBS, PARAMS_PER_NET),
+    };
+    let net = net_of(ip);
+    let now = Instant::now();
+    let mut l = lock(s);
+    if l.recent.len() > 4096 {
+        l.recent.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < WINDOW));
+    }
+    let mine = l.running.iter().any(|(i, k)| *i == ip && *k == kind);
+    let on_net = l.running.iter().filter(|(i, k)| *k == kind && net_of(*i) == net).count();
+    let total = l.running.iter().filter(|(_, k)| *k == kind).count();
+    let q = l.recent.entry((net, kind)).or_default();
+    while q.front().is_some_and(|t| now.duration_since(*t) >= WINDOW) {
+        q.pop_front();
+    }
+    let in_window = q.len();
+    if mine {
+        return Err((429, "You already have one running. Wait for it to finish."));
+    }
+    if on_net >= PER_NET_RUNNING {
+        return Err((429, "Your network already has scans running. Wait for one to finish."));
+    }
+    if in_window >= per_window {
+        return Err((429, "Too many runs from your network in the last 10 minutes. Try again later."));
+    }
+    if total >= cap {
+        return Err((503, "Every scanner is busy right now. Try again in a minute."));
+    }
+    l.recent.entry((net, kind)).or_default().push_back(now);
+    l.running.push((ip, kind));
+    Ok(Permit { s, ip, kind })
+}
+
+/// Counts a request as in flight until it is answered.
+struct InFlight(Arc<Shared>);
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.inflight.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 pub fn serve(opts: ServeOptions) -> Result<()> {
@@ -124,10 +255,25 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
         eprintln!("usage log: {}", p.display());
     }
     let salt = std::collections::hash_map::RandomState::new();
-    let shared = Arc::new(Shared { opts, running: Mutex::new(Vec::new()), counter: AtomicU64::new(0), exe, salt });
+    let shared = Arc::new(Shared {
+        opts,
+        limits: Mutex::new(Limits::default()),
+        inflight: AtomicUsize::new(0),
+        counter: AtomicU64::new(0),
+        exe,
+        salt,
+    });
     for req in server.incoming_requests() {
-        let shared = shared.clone();
-        std::thread::spawn(move || handle(req, &shared));
+        if shared.inflight.load(Ordering::Relaxed) >= MAX_INFLIGHT {
+            respond(req, 503, "text/plain", "busy, try again in a minute");
+            continue;
+        }
+        shared.inflight.fetch_add(1, Ordering::Relaxed);
+        let guard = InFlight(shared.clone());
+        std::thread::spawn(move || {
+            handle(req, &guard.0);
+            drop(guard);
+        });
     }
     Ok(())
 }
@@ -145,6 +291,35 @@ fn respond(req: tiny_http::Request, status: u16, ctype: &str, body: impl Into<Ve
 
 fn respond_json(req: tiny_http::Request, status: u16, v: &Value) {
     respond(req, status, "application/json; charset=utf-8", v.to_string());
+}
+
+/// A failed request: the visitor's own message as a 400, anything else logged
+/// with a reference and answered with a fixed 500.
+fn fail(req: tiny_http::Request, s: &Shared, e: anyhow::Error) {
+    if let Some(m) = e.downcast_ref::<Shown>() {
+        return respond_json(req, 400, &json!({ "error": m.0 }));
+    }
+    let id = s.counter.fetch_add(1, Ordering::Relaxed);
+    eprintln!("[redteam-web] ref={id:x} {e:#}");
+    respond_json(
+        req,
+        500,
+        &json!({ "error": format!("Something went wrong on our side (ref {id:x}). Try again, or run kaspa-redteam on your own machine.") }),
+    )
+}
+
+/// Child-process output fit to show: no server paths, no configured API address, not too long.
+fn tidy(text: &str, dir: &Path, s: &Shared) -> String {
+    let mut t = scrub(text, dir);
+    let tmp = std::env::temp_dir().display().to_string();
+    if tmp.len() > 1 {
+        t = t.replace(&format!("{tmp}/"), "").replace(&tmp, ".");
+    }
+    if let Some(api) = s.opts.api.as_deref().map(|a| a.trim_end_matches('/')).filter(|a| !a.is_empty()) {
+        t = t.replace(api, "the transaction API");
+    }
+    let t = t.trim().trim_start_matches("error: ").to_string();
+    if t.chars().count() > 2000 { format!("{}...", t.chars().take(2000).collect::<String>()) } else { t }
 }
 
 /// `https://host` the request was made to (plain `http` only for a local address).
@@ -167,22 +342,22 @@ fn origin(req: &tiny_http::Request) -> String {
     format!("{scheme}://{host}")
 }
 
-/// Who is asking: the socket address, or the proxy's header when the request
-/// came through a reverse proxy on this machine.
+/// Who is asking: the socket address, or, when the request came through the
+/// reverse proxy on this machine, the X-Real-IP header that proxy sets.
+/// X-Forwarded-For is never read: its first entry is whatever the client wrote.
+/// The proxy must take the address from a source the client cannot write
+/// (behind Cloudflare: CF-Connecting-IP, with the origin locked to Cloudflare).
+/// Without the header every request counts as the proxy, which is strict, not open.
 fn client_ip(req: &tiny_http::Request) -> IpAddr {
     let peer = req.remote_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
     if !peer.is_loopback() {
         return peer;
     }
-    for h in req.headers() {
-        let name = h.field.as_str().as_str().to_ascii_lowercase();
-        if name == "x-real-ip" || name == "x-forwarded-for" {
-            if let Some(ip) = h.value.as_str().split(',').next().and_then(|s| s.trim().parse().ok()) {
-                return ip;
-            }
-        }
-    }
-    peer
+    req.headers()
+        .iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("x-real-ip"))
+        .and_then(|h| h.value.as_str().trim().parse().ok())
+        .unwrap_or(peer)
 }
 
 fn handle(mut req: tiny_http::Request, s: &Shared) {
@@ -249,53 +424,44 @@ fn handle(mut req: tiny_http::Request, s: &Shared) {
         }
         (&tiny_http::Method::Get, "/health") => respond(req, 200, "text/plain", "ok"),
         (&tiny_http::Method::Post, "/api/params") => {
+            let ip = client_ip(&req);
+            // The slot is taken before the body is read: a refused request costs nothing.
+            let permit = match admit(s, ip, Kind::Params) {
+                Ok(p) => p,
+                Err((code, msg)) => return respond_json(req, code, &json!({ "error": msg })),
+            };
             let mut body = Vec::new();
             let read = req.as_reader().take(MAX_BODY as u64 + 1).read_to_end(&mut body);
             if read.is_err() || body.len() > MAX_BODY {
                 return respond_json(req, 413, &json!({ "error": "That upload is over 1 MiB." }));
             }
-            match params_of(&body, s) {
+            let result = params_of(&body, s);
+            drop(permit);
+            match result {
                 Ok(v) => respond_json(req, 200, &v),
-                Err(e) => respond_json(req, 400, &json!({ "error": format!("{e:#}") })),
+                Err(e) => fail(req, s, e),
             }
         }
         (&tiny_http::Method::Post, "/api/scan") => {
             let ip = client_ip(&req);
+            let permit = match admit(s, ip, Kind::Scan) {
+                Ok(p) => p,
+                Err((code, msg)) => return respond_json(req, code, &json!({ "error": msg })),
+            };
             let mut body = Vec::new();
             let read = req.as_reader().take(MAX_BODY as u64 + 1).read_to_end(&mut body);
             if read.is_err() || body.len() > MAX_BODY {
                 return respond_json(req, 413, &json!({ "error": "That upload is over 1 MiB." }));
             }
-            // One scan per visitor, and a cap overall.
-            {
-                let mut running = s.running.lock().unwrap();
-                if running.contains(&ip) {
-                    drop(running);
-                    return respond_json(
-                        req,
-                        429,
-                        &json!({ "error": "You already have a scan running. Wait for it to finish." }),
-                    );
-                }
-                if running.len() >= s.opts.jobs {
-                    drop(running);
-                    return respond_json(
-                        req,
-                        503,
-                        &json!({ "error": "Every scanner is busy right now. Try again in a minute." }),
-                    );
-                }
-                running.push(ip);
-            }
             let started = Instant::now();
             let result = scan(&body, s);
-            s.running.lock().unwrap().retain(|x| *x != ip);
+            drop(permit);
             if let Some(path) = &s.opts.usage_log {
                 usage_line(path, s, ip, &body, &result, started.elapsed());
             }
             match result {
                 Ok(v) => respond_json(req, 200, &v),
-                Err(e) => respond_json(req, 400, &json!({ "error": format!("{e:#}") })),
+                Err(e) => fail(req, s, e),
             }
         }
         _ => respond(req, 404, "text/plain", "not found"),
@@ -429,14 +595,14 @@ fn safe_name(name: &str, ext: &str, fallback: &str) -> String {
 }
 
 fn scan(body: &[u8], s: &Shared) -> Result<Value> {
-    let req: Value = serde_json::from_slice(body).context("the request is not JSON")?;
+    let req: Value = serde_json::from_slice(body).map_err(|_| shown("The request is not JSON."))?;
     let source = req.get("source").and_then(|v| v.as_str()).unwrap_or("");
     let baseline = req.get("baseline").and_then(|v| v.as_str()).unwrap_or("");
     // A project: several files that work together, tested as one program.
     let mut project: Vec<(String, String)> = Vec::new();
     if let Some(list) = req.get("files").and_then(|v| v.as_array()) {
         if list.len() > MAX_FILES {
-            anyhow::bail!("At most {MAX_FILES} files at once.");
+            refuse!("At most {MAX_FILES} files at once.");
         }
         for f in list {
             let src = f.get("source").and_then(|v| v.as_str()).unwrap_or("");
@@ -444,7 +610,7 @@ fn scan(body: &[u8], s: &Shared) -> Result<Value> {
                 continue;
             }
             if src.len() > MAX_SOURCE {
-                anyhow::bail!("A contract is over 256 KiB.");
+                refuse!("A contract is over 256 KiB.");
             }
             let mut name = safe_name(f.get("filename").and_then(|v| v.as_str()).unwrap_or(""), ".sil", "contract.sil");
             let mut k = 2;
@@ -465,7 +631,7 @@ fn scan(body: &[u8], s: &Shared) -> Result<Value> {
         .filter(|p| !p.is_empty())
     {
         if txids.len() >= MAX_TXIDS {
-            anyhow::bail!("At most {MAX_TXIDS} transaction ids at once.");
+            refuse!("At most {MAX_TXIDS} transaction ids at once.");
         }
         let (id, name) = part.split_once(':').unwrap_or((part, ""));
         let ok = id.len() == 64
@@ -473,7 +639,7 @@ fn scan(body: &[u8], s: &Shared) -> Result<Value> {
             && name.len() <= 40
             && name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
         if !ok {
-            anyhow::bail!(
+            refuse!(
                 "`{}` is not a transaction id (64 hex characters, optionally :name).",
                 part.chars().take(80).collect::<String>()
             );
@@ -482,22 +648,22 @@ fn scan(body: &[u8], s: &Shared) -> Result<Value> {
     }
     let network = req.get("network").and_then(|v| v.as_str()).unwrap_or("mainnet");
     if crate::fetch::api_for(network).is_none() {
-        anyhow::bail!("Unknown network `{}`.", network.chars().take(20).collect::<String>());
+        refuse!("Unknown network `{}`.", network.chars().take(20).collect::<String>());
     }
     if !txids.is_empty() && !project.is_empty() {
-        anyhow::bail!("Transaction ids work with one .sil file at a time for now.");
+        refuse!("Transaction ids work with one .sil file at a time for now.");
     }
     if source.trim().is_empty() && baseline.trim().is_empty() && project.is_empty() && txids.is_empty() {
-        anyhow::bail!("Give a .sil contract (or a baseline file, or transaction ids).");
+        refuse!("Give a .sil contract (or a baseline file, or transaction ids).");
     }
     if source.len() > MAX_SOURCE {
-        anyhow::bail!("That contract is over 256 KiB.");
+        refuse!("That contract is over 256 KiB.");
     }
     let mut args = Vec::new();
     if let Some(list) = req.get("args").and_then(|v| v.as_array()) {
         for a in list.iter().filter_map(|a| a.as_str()).map(str::trim).filter(|a| !a.is_empty()) {
             if args.len() >= MAX_ARGS {
-                anyhow::bail!("At most {MAX_ARGS} constructor values.");
+                refuse!("At most {MAX_ARGS} constructor values.");
             }
             let ok = a.len() <= 300
                 && a.split_once('=').is_some_and(|(k, _)| {
@@ -505,7 +671,7 @@ fn scan(body: &[u8], s: &Shared) -> Result<Value> {
                 })
                 && !a.chars().any(char::is_control);
             if !ok {
-                anyhow::bail!("Constructor value `{}` is not NAME=VALUE.", a.chars().take(60).collect::<String>());
+                refuse!("Constructor value `{}` is not NAME=VALUE.", a.chars().take(60).collect::<String>());
             }
             args.push(a.to_string());
         }
@@ -537,10 +703,10 @@ fn scan(body: &[u8], s: &Shared) -> Result<Value> {
     let compiled = req.get("compiled").and_then(|v| v.as_str()).unwrap_or("").trim();
     if !compiled.is_empty() {
         if !project.is_empty() || source.trim().is_empty() {
-            anyhow::bail!("A compiled script goes with exactly one .sil file (its source).");
+            refuse!("A compiled script goes with exactly one .sil file (its source).");
         }
         if compiled.len() > 512 * 1024 {
-            anyhow::bail!("The compiled file is over 512 KiB.");
+            refuse!("The compiled file is over 512 KiB.");
         }
         std::fs::write(dir.join("compiled.json"), compiled)?;
         cmd.arg("--compiled").arg("compiled.json");
@@ -549,7 +715,7 @@ fn scan(body: &[u8], s: &Shared) -> Result<Value> {
     let args_json = req.get("args_json").and_then(|v| v.as_str()).unwrap_or("").trim();
     if !args_json.is_empty() {
         if args_json.len() > 64 * 1024 {
-            anyhow::bail!("The constructor values are over 64 KiB.");
+            refuse!("The constructor values are over 64 KiB.");
         }
         std::fs::write(dir.join("constructor-values.json"), args_json)?;
         cmd.arg("--args").arg("constructor-values.json");
@@ -590,12 +756,12 @@ fn scan(body: &[u8], s: &Shared) -> Result<Value> {
         };
         let msg = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).trim().to_string();
         match status {
-            None => anyhow::bail!(
+            None => refuse!(
                 "Fetching the transactions took longer than {} s. Try fewer, or run `kaspa-redteam fetch` yourself.",
                 limit.as_secs()
             ),
             Some(st) if !st.success() => {
-                anyhow::bail!("Could not fetch the transactions: {}", msg.trim_start_matches("error: "))
+                refuse!("Could not fetch the transactions: {}", tidy(&msg, &dir, s))
             }
             Some(_) => {}
         }
@@ -647,15 +813,19 @@ fn scan(body: &[u8], s: &Shared) -> Result<Value> {
     let stdout = out_t.join().unwrap_or_default();
     let stderr = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).trim().to_string();
     let Some(status) = status else {
-        anyhow::bail!(
+        refuse!(
             "The scan took longer than {} s and was stopped. Run kaspa-redteam on your own machine for big contracts.",
             s.opts.timeout
         );
     };
     match status.code() {
         Some(0) | Some(1) => {}
-        Some(2) => anyhow::bail!("{}", stderr.trim_start_matches("error: ")),
-        _ => anyhow::bail!("The scanner stopped unexpectedly (out of memory?). {stderr}"),
+        // Exit 2: the scanner's own message about the contract, for the visitor.
+        Some(2) => refuse!("{}", tidy(&stderr, &dir, s)),
+        _ => {
+            eprintln!("[redteam-web] scanner stopped ({status}): {}", tidy(&stderr, &dir, s));
+            refuse!("The scanner stopped unexpectedly (out of memory?). Run kaspa-redteam on your own machine for big contracts.")
+        }
     }
     let mut report: Value = serde_json::from_slice(&stdout).context("read the scanner's report")?;
     // Finding files, for download; paths inside them point at the temp folder, so show bare names.
@@ -687,7 +857,7 @@ fn scan(body: &[u8], s: &Shared) -> Result<Value> {
 /// The constructor parameters of the uploaded file(s), for the form: compiled
 /// in a child process like a scan, with a short limit.
 fn params_of(body: &[u8], s: &Shared) -> Result<Value> {
-    let req: Value = serde_json::from_slice(body).context("the request is not JSON")?;
+    let req: Value = serde_json::from_slice(body).map_err(|_| shown("The request is not JSON."))?;
     let mut files: Vec<(String, String)> = Vec::new();
     let list = req.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     for f in list.iter().take(MAX_FILES) {
@@ -704,7 +874,7 @@ fn params_of(body: &[u8], s: &Shared) -> Result<Value> {
         files.push((name, src.to_string()));
     }
     if files.is_empty() {
-        anyhow::bail!("No contract to read.");
+        refuse!("No contract to read.");
     }
     let n = s.counter.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("kaspa-redteam-params-{}-{n}", std::process::id()));
@@ -727,7 +897,7 @@ fn params_of(body: &[u8], s: &Shared) -> Result<Value> {
         if started.elapsed() > Duration::from_secs(15) {
             let _ = child.kill();
             let _ = child.wait();
-            anyhow::bail!("Reading the constructor took too long.");
+            refuse!("Reading the constructor took too long.");
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -737,7 +907,7 @@ fn params_of(body: &[u8], s: &Shared) -> Result<Value> {
     child.stderr.take().expect("piped").take(64 * 1024).read_to_end(&mut err)?;
     if !status.success() {
         let e = String::from_utf8_lossy(&err).trim().to_string();
-        anyhow::bail!("{}", e.trim_start_matches("error: "));
+        refuse!("{}", tidy(&e, &dir, s));
     }
     Ok(json!({ "contracts": serde_json::from_slice::<Value>(&out).context("read the parameters")? }))
 }
