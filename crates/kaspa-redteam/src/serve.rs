@@ -11,13 +11,14 @@
 //! Limits (Nov 28, 2026, after a day-long probe of Kaspero Labs): every endpoint
 //! that starts a child process takes a permit first. One per visitor at a time,
 //! at most PER_NET_RUNNING per network (/24 or /64), a cap per network per
-//! WINDOW, and a cap overall. The visitor's address comes only from the
+//! WINDOW (only requests that started a child process count), and a cap overall. The visitor's address comes only from the
 //! X-Real-IP header our own nginx sets; X-Forwarded-For is ignored.
 //! Visitors see only messages written for them; anything else is logged with a
 //! short reference and answered with a fixed text.
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::net::IpAddr;
@@ -188,6 +189,19 @@ struct Permit<'a> {
     s: &'a Shared,
     ip: IpAddr,
     kind: Kind,
+    at: Instant,
+}
+impl Permit<'_> {
+    /// Gives back the window count of a request that never started a child
+    /// process (bad body, too big, refused on validation): only real runs count.
+    fn refund(&self) {
+        let mut l = lock(self.s);
+        if let Some(q) = l.recent.get_mut(&(net_of(self.ip), self.kind)) {
+            if let Some(i) = q.iter().rposition(|t| *t == self.at) {
+                q.remove(i);
+            }
+        }
+    }
 }
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
@@ -232,7 +246,7 @@ fn admit(s: &Shared, ip: IpAddr, kind: Kind) -> std::result::Result<Permit<'_>, 
     }
     l.recent.entry((net, kind)).or_default().push_back(now);
     l.running.push((ip, kind));
-    Ok(Permit { s, ip, kind })
+    Ok(Permit { s, ip, kind, at: now })
 }
 
 /// Counts a request as in flight until it is answered.
@@ -433,9 +447,14 @@ fn handle(mut req: tiny_http::Request, s: &Shared) {
             let mut body = Vec::new();
             let read = req.as_reader().take(MAX_BODY as u64 + 1).read_to_end(&mut body);
             if read.is_err() || body.len() > MAX_BODY {
+                permit.refund();
                 return respond_json(req, 413, &json!({ "error": "That upload is over 1 MiB." }));
             }
-            let result = params_of(&body, s);
+            let spawned = Cell::new(false);
+            let result = params_of(&body, s, &spawned);
+            if !spawned.get() {
+                permit.refund();
+            }
             drop(permit);
             match result {
                 Ok(v) => respond_json(req, 200, &v),
@@ -451,10 +470,15 @@ fn handle(mut req: tiny_http::Request, s: &Shared) {
             let mut body = Vec::new();
             let read = req.as_reader().take(MAX_BODY as u64 + 1).read_to_end(&mut body);
             if read.is_err() || body.len() > MAX_BODY {
+                permit.refund();
                 return respond_json(req, 413, &json!({ "error": "That upload is over 1 MiB." }));
             }
             let started = Instant::now();
-            let result = scan(&body, s);
+            let spawned = Cell::new(false);
+            let result = scan(&body, s, &spawned);
+            if !spawned.get() {
+                permit.refund();
+            }
             drop(permit);
             if let Some(path) = &s.opts.usage_log {
                 usage_line(path, s, ip, &body, &result, started.elapsed());
@@ -594,7 +618,8 @@ fn safe_name(name: &str, ext: &str, fallback: &str) -> String {
     }
 }
 
-fn scan(body: &[u8], s: &Shared) -> Result<Value> {
+/// `spawned` turns true once a child process starts: from then on the run counts.
+fn scan(body: &[u8], s: &Shared, spawned: &Cell<bool>) -> Result<Value> {
     let req: Value = serde_json::from_slice(body).map_err(|_| shown("The request is not JSON."))?;
     let source = req.get("source").and_then(|v| v.as_str()).unwrap_or("");
     let baseline = req.get("baseline").and_then(|v| v.as_str()).unwrap_or("");
@@ -735,6 +760,7 @@ fn scan(body: &[u8], s: &Shared) -> Result<Value> {
         }
         f.current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         limit_memory(&mut f);
+        spawned.set(true);
         let mut child = f.spawn().context("start the fetcher")?;
         let err = child.stderr.take().expect("piped");
         let err_t = std::thread::spawn(move || {
@@ -785,6 +811,7 @@ fn scan(body: &[u8], s: &Shared) -> Result<Value> {
         .stderr(Stdio::piped());
     limit_memory(&mut cmd);
 
+    spawned.set(true);
     let mut child = cmd.spawn().context("start the scanner")?;
     let mut out = child.stdout.take().expect("piped");
     let err = child.stderr.take().expect("piped");
@@ -856,7 +883,7 @@ fn scan(body: &[u8], s: &Shared) -> Result<Value> {
 
 /// The constructor parameters of the uploaded file(s), for the form: compiled
 /// in a child process like a scan, with a short limit.
-fn params_of(body: &[u8], s: &Shared) -> Result<Value> {
+fn params_of(body: &[u8], s: &Shared, spawned: &Cell<bool>) -> Result<Value> {
     let req: Value = serde_json::from_slice(body).map_err(|_| shown("The request is not JSON."))?;
     let mut files: Vec<(String, String)> = Vec::new();
     let list = req.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -888,6 +915,7 @@ fn params_of(body: &[u8], s: &Shared) -> Result<Value> {
     }
     cmd.current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     limit_memory(&mut cmd);
+    spawned.set(true);
     let mut child = cmd.spawn().context("start the reader")?;
     let started = Instant::now();
     let status = loop {

@@ -6,8 +6,8 @@
 #   bash tools/check-web.sh http://127.0.0.1:8790 redteam.kasperolabs.com
 #
 # Harmless by design: it only sends malformed bodies and scans the page's own
-# built-in example. It uses about 12 scans and 12 constructor reads of this
-# box's 10-minute allowance, so run it at most twice in 10 minutes.
+# built-in example. Malformed bodies cost nothing; each run uses 1 scan and 1
+# constructor read of this box's 10-minute allowance (30 and 120).
 set -u
 BASE=${1:-http://127.0.0.1:8790}
 HOST=${2:-}
@@ -28,7 +28,9 @@ for b in 'null' '[]' '"x"' '42' 'not json' '{"source":["x"]}' '{"source":{"$ne":
     '{"files":"x"}' '{"files":[null,1,{"source":[]}]}' '{"txids":["a"]}' '{"args":"x"}' '{"network":{"a":1}}'; do
     for ep in /api/scan /api/params; do
         c=$(post "$ep" "$b")
-        if [[ $c == 4* ]] && ! grep -q '/tmp/' "$BODY"; then
+        if [[ $c == 429 ]]; then
+            bad "$ep $b -> 429: a limit answered instead of the body check (a run in progress, or the 10-minute allowance is used up)"
+        elif [[ $c == 4* ]] && ! grep -q '/tmp/' "$BODY"; then
             ok "$ep $b -> $c"
         else
             bad "$ep $b -> $c $(head -c 200 "$BODY")"
