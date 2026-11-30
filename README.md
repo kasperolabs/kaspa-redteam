@@ -97,6 +97,10 @@ A covenant that checks a Groth16 proof (`r0.g16.verify`, `g16.verify`) cannot be
 
 That tests everything around the proof: whether the covenant binds its outputs to what the journal says, whether a proof copied from the mempool can be reused with other outputs, whether value can move without one. It does not test the circuit, or whether the key in the script is the right one. The report says so in a note. `examples/zk_payout_FAIL.sil` pays whoever submits a valid proof (SEC-01: copy it from the mempool); `_PASS` binds the payout to the key the journal names.
 
+A contract that takes its verifying key as a constructor value (`g16.verify(vk, proof, input)` with `byte[] vk`) gets the test key of the right shape when no value is given. A real key given with `--arg vk=0x...` is swapped the same way for the search, since the tool has no proof for it.
+
+With transactions that already happened, the proofs are the real ones and the key stays the one on chain: see [Real proofs](#real-proofs-zk-covenants-in-real-transactions) below.
+
 ### Older SilverScript
 
 The language still changes, and the tool compiles with the current SilverScript. A file that does not parse is reported as a syntax error, in those words. For the changes it knows, the tool tests the file rewritten in current syntax and says so in the report:
@@ -104,10 +108,6 @@ The language still changes, and the tool compiles with the current SilverScript.
 - Aug 3, 2026 (SilverScript PR #193): struct literals and destructuring name their type. `State s = { a: x }` is now `State s = State { a: x }`, `validateOutputState(0, { .. })` is `validateOutputState(0, State { .. })`, and `{ a: int x } = readInputState(1);` is `State { a: int x } = readInputState(1);`.
 
 What is tested is today's compile. A contract already on chain keeps the bytecode an older compiler made, which may differ; to test exactly what is deployed, give its real transactions with `--baseline`.
-
-A contract that takes its verifying key as a constructor value (`g16.verify(vk, proof, input)` with `byte[] vk`) gets the test key of the right shape when no value is given. A real key given with `--arg vk=0x...` is swapped the same way for the search, since the tool has no proof for it.
-
-With transactions that already happened, the proofs are the real ones and the key stays the one on chain: see [Real proofs](#real-proofs-zk-covenants-in-real-transactions) below.
 
 Argent files (`.ag`) are not SilverScript. A dropped `.ag` gets a plain message instead of a syntax error: compile it with argentc and test the `sil/*.sil` files it generates, together, in one run. An Argent file that only declares an interface for contracts written in SilverScript needs no testing of its own; test those `.sil` files.
 
