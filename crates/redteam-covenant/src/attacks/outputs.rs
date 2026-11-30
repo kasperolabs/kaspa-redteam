@@ -218,6 +218,8 @@ impl CovenantAttack for Out04 {
     }
     fn attempts(&self, cx: &AttackCx) -> Result<Vec<Attempt>, String> {
         let mut out = Vec::new();
+        // Real transactions whose whole leftover is the fee a wallet pays for their weight.
+        let mut only_the_fee: Vec<(String, u64, u64)> = Vec::new();
         for (p, b) in cx.live_paths().filter(|(_, b)| b.permissionless()) {
             // What the honest spend did not pay out: the fee, plus change it
             // sent back to the covenant's own address (which no rule may require).
@@ -255,10 +257,33 @@ impl CovenantAttack for Out04 {
                         )
                     })
                 });
-            let take = left - NORMAL_FEE;
             let mut plan = b.plan.clone();
             plan.outputs = kept;
-            plan.outputs.push(OutputSpec::new(take, Dest::Key(KeyRef::Attacker)));
+            plan.outputs.push(OutputSpec::new(left - NORMAL_FEE, Dest::Key(KeyRef::Attacker)));
+            // A real transaction's leftover has to pay the network first: what a
+            // node asks for a transaction of this weight is not there to keep.
+            // (The sandbox's own spends leave a token fee, so this is for real
+            // transactions only.) A spend that checks a proof weighs about a
+            // hundred times a plain one, and so does its fee.
+            let mut fee = NORMAL_FEE;
+            if p.imported {
+                // The fee a wallet pays for the real transaction as it stands.
+                if let Some((grams, own)) = cx.judge.wallet_fee_of(cx.contract, &b.plan) {
+                    if left <= own + 4 * NORMAL_FEE {
+                        only_the_fee.push((p.entry.clone(), left, grams));
+                        continue;
+                    }
+                }
+                // Above that, the copy still has to pay what the network relays it for.
+                if let Some((_, floor)) = cx.judge.relay_floor_of(cx.contract, &plan) {
+                    if left <= floor + 4 * NORMAL_FEE {
+                        continue;
+                    }
+                    fee = fee.max(floor);
+                }
+            }
+            let take = left - fee;
+            plan.outputs.last_mut().expect("just pushed").value = take;
             let who = if b.secrets.is_empty() {
                 "anyone".to_string()
             } else if let Some(r) = crate::readings(&b.secrets) {
@@ -271,15 +296,24 @@ impl CovenantAttack for Out04 {
                 label: format!("honest outputs kept, the {} left over to attacker", kas(take)),
                 plan,
                 explanation: format!(
-                    "the path fixes its payouts but not what is left of the coin. Here the coin held {} and the payouts total {}, so {who} kept {} by adding an output of their own. A coin that always holds exactly the payouts plus the fee loses nothing.",
+                    "the path fixes its payouts but not what is left of the coin. Here the coin held {} and the payouts total {}, so {who} kept {} by adding an output of their own{}. A coin that always holds exactly the payouts plus the fee loses nothing.",
                     kas(b.plan.input_total()),
                     kas(paid),
-                    kas(take)
+                    kas(take),
+                    if fee > NORMAL_FEE { format!(" (after the {} the network asks for a transaction of this weight)", kas(fee)) } else { String::new() }
                 ),
                 severity: None,
                 takeover: false,
                 benign,
             });
+        }
+        if let Some((path, left, grams)) = only_the_fee.first() {
+            cx.note(format!(
+                "OUT-04: on {} real transaction(s) what the outputs leave is the fee a wallet pays for a transaction of that weight ({} sompi per gram of its heaviest mass, storage mass included; `{path}` weighs {grams} grams and left {}), so there is nothing left over to keep",
+                only_the_fee.len(),
+                crate::sandbox::RELAY_SOMPI_PER_GRAM,
+                kas(*left)
+            ));
         }
         if out.is_empty() {
             return Err("no explored permissionless path leaves value unclaimed".into());

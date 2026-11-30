@@ -64,6 +64,79 @@ pub fn test_proof() -> Vec<u8> {
     out
 }
 
+/// A verifying key for `n` public inputs made with known secrets, like
+/// `test_vk`, but with a real weight on every input: a proof under it stands
+/// for one set of inputs and no other, as under a real key. `bound_proof`
+/// makes its proofs. For tests of the attacks that run on real proofs
+/// (pack `zk`), where a key that accepts anything would prove nothing.
+pub fn bound_vk(n: usize) -> Vec<u8> {
+    let (a, b, g, d) = (scalar("alpha"), scalar("beta"), scalar("gamma"), scalar("delta"));
+    let mut out = Vec::new();
+    ser(&g1(a), &mut out);
+    ser(&g2(b), &mut out);
+    ser(&g2(g), &mut out);
+    ser(&g2(d), &mut out);
+    ser(&((n as u64) + 1), &mut out);
+    for i in 0..=n {
+        ser(&g1(scalar(&format!("bound k{i}"))), &mut out);
+    }
+    out
+}
+
+/// A proof `bound_vk(inputs.len())` accepts for exactly these public inputs
+/// (32 bytes each, little-endian, below the field's modulus). `tag` picks the
+/// randomness, so two tags give two different proofs of one statement.
+pub fn bound_proof(inputs: &[[u8; 32]], tag: &str) -> Option<Vec<u8>> {
+    let (a, b, g, d) = (scalar("alpha"), scalar("beta"), scalar("gamma"), scalar("delta"));
+    let mut k = scalar("bound k0");
+    for (i, x) in inputs.iter().enumerate() {
+        let x = Fr::deserialize_with_mode(&x[..], Compress::No, Validate::Yes).ok()?;
+        k += x * scalar(&format!("bound k{}", i + 1));
+    }
+    let (pa, pb) = (scalar(&format!("bound a {tag}")), scalar(&format!("bound b {tag}")));
+    let c = (pa * pb - a * b - k * g) * d.inverse()?;
+    let mut out = Vec::new();
+    ser(&g1(pa), &mut out);
+    ser(&g2(pb), &mut out);
+    ser(&g1(c), &mut out);
+    Some(out)
+}
+
+/// A compressed Groth16 proof as the engine takes it: A in G1, B in G2, C in
+/// G1, 128 bytes, every point on its curve and in its group.
+fn proof_points(bytes: &[u8]) -> Option<(G1Affine, G2Affine, G1Affine)> {
+    if bytes.len() != 128 {
+        return None;
+    }
+    let mut r = bytes;
+    let a = G1Affine::deserialize_with_mode(&mut r, Compress::Yes, Validate::Yes).ok()?;
+    let b = G2Affine::deserialize_with_mode(&mut r, Compress::Yes, Validate::Yes).ok()?;
+    let c = G1Affine::deserialize_with_mode(&mut r, Compress::Yes, Validate::Yes).ok()?;
+    (r.is_empty() && !a.is_zero() && !b.is_zero()).then_some((a, b, c))
+}
+
+/// Do these bytes read as a Groth16 proof? Random 128 bytes pass with a chance
+/// of about one in eight (each point must decode), so callers treat this as
+/// "looks like a proof" and let the script's own verdict decide.
+pub fn is_proof(bytes: &[u8]) -> bool {
+    proof_points(bytes).is_some()
+}
+
+/// The same statement proven by other bytes: (A, B, C) becomes (rA, B/r, C).
+/// Anyone can do this to any Groth16 proof without knowing the witness; the
+/// pairing check cannot tell the two apart.
+pub fn rerandomized(proof: &[u8]) -> Option<Vec<u8>> {
+    let (a, b, c) = proof_points(proof)?;
+    let r = scalar("rerandomize");
+    let a2 = (a.into_group() * r).into_affine();
+    let b2 = (b.into_group() * r.inverse()?).into_affine();
+    let mut out = Vec::with_capacity(128);
+    ser(&a2, &mut out);
+    ser(&b2, &mut out);
+    ser(&c, &mut out);
+    (out.len() == 128 && out != proof).then_some(out)
+}
+
 /// If `bytes` is a compressed Groth16 verifying key, its public-input count.
 fn vk_inputs(bytes: &[u8]) -> Option<usize> {
     if bytes.len() < 232 + 64 || (bytes.len() - 232) % 32 != 0 {
@@ -153,6 +226,41 @@ mod tests {
     }
 }
 
+
+/// If the source hands `name` to `g16.verify` as its verifying key, the number
+/// of public inputs that call checks: `g16.verify(name, proof, a, b)` is 2.
+/// (`r0.g16.verify` carries its own key and takes none.)
+pub fn key_param(source: &str, name: &str) -> Option<usize> {
+    let pat = "g16.verify(";
+    let mut from = 0;
+    while let Some(i) = source[from..].find(pat) {
+        let at = from + i;
+        from = at + pat.len();
+        if source[..at].ends_with("r0.") {
+            continue;
+        }
+        // Arguments up to the matching parenthesis, split at top-level commas.
+        let (mut depth, mut args, mut cur) = (0usize, Vec::new(), String::new());
+        for c in source[from..].chars() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' if depth == 0 => break,
+                ')' | ']' => depth -= 1,
+                ',' if depth == 0 => {
+                    args.push(std::mem::take(&mut cur));
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(c);
+        }
+        args.push(cur);
+        if args.len() >= 2 && args[0].trim() == name {
+            return Some(args.len() - 2);
+        }
+    }
+    None
+}
 
 /// A journal laid out the way the entry reads it. Journals are read by
 /// slicing: `require(byte[32](journal.slice(0, 32)) == chain_commitment)`,

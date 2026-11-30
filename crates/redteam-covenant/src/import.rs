@@ -468,6 +468,13 @@ fn parse_one(
     for s in specs.iter_mut() {
         if let Some(rec) = crate::known::recognize(&s.signature_script, pins) {
             s.named = crate::known::state_ints(&rec.state);
+            // State first: a field of the coin's state wins over a constructor
+            // value of the same name.
+            for (k, v) in &rec.pin.ints {
+                if !s.named.iter().any(|(n, _)| n == k) {
+                    s.named.push((k.clone(), *v));
+                }
+            }
         }
     }
     if !specs.iter().any(|s| s.target) {

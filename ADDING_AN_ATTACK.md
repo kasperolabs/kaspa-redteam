@@ -56,6 +56,11 @@ What you get in `cx`:
 - Imported baselines (`--baseline`) arrive as ordinary paths with `imported: true`, so most attacks need no special handling.
 - Helpers in `attacks/mod.rs`: `pay_all_to_attacker`, `map_covenant_args`.
 
+- An accepted attempt that is expected and harmless: set `benign: Some("why")` and the report gets a note instead of a finding (ZK-04, a fee allowance the covenant names).
+- Fees on real transactions: `cx.judge.relay_floor_of(contract, &plan)` is what the network relays a plan's transaction for, `cx.judge.wallet_fee_of(contract, &plan)` what a wallet pays for it (storage mass included). A proof-checked spend weighs around 170,000 grams, so do not measure a leftover against a plain payment's fee.
+
+An attack that only makes sense on real transactions (pack `zk`, FEE-02) has no `.sil` fixtures: a fixture is searched from source, and these need a spend that happened. Write the transactions in a test instead, as `tests/zk_real.rs` does: a covenant compiled with `Contract::load_deployed`, a baseline file built in the test, `import::load_with`, `run_paths`. For a proof-checked covenant, `zk::bound_vk(n)` is a verifying key whose proofs commit to their inputs like a real key's, and `zk::bound_proof(&inputs, tag)` makes them; `zk::test_vk(n)` is the key that accepts anything. Add the pack or id to the skip list in `tests/fixtures.rs` with the name of the test file.
+
 Rules the runner enforces:
 
 - One finding per path per attack (the first accepted variant), so order variants from most to least severe.

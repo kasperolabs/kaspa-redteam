@@ -15,6 +15,7 @@ pub mod outputs;
 pub mod secrets;
 pub mod sig;
 pub mod state;
+pub mod zk;
 
 use crate::sandbox::{ArgRecipe, Dest, InputSpec, OutputSpec, SpendPlan};
 use crate::wallets::KeyRef;

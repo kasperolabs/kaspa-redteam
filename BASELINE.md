@@ -97,7 +97,9 @@ When a listed key signs and pays into a transaction, some of its outputs are jus
 - the output is a plain payment to an address no other coin's program or state names, and the signer's coins paid in at least its value (a payment to the maker an order names stays protected, wherever the money came from); or
 - the output is a new coin of a covenant family (a token cell) whose other new coins already carry all the KAS the family's coins brought in.
 
-OUT-04 does the same for a leftover: within a number the covenant's state names as a tip, fee or budget (`refundTip`, `keeperTip`, `max_extra`, `maxFee`) it is a note that names the field; no more than what the transaction already pays the signer, it is the fee taken from the signer's own share. A leftover above them stays a finding. Field names need the program: give its `.sil` next to the baseline (`--baseline-only`, README: Projects).
+OUT-04 does the same for a leftover: within a number the covenant's state names as a tip, fee or budget (`refundTip`, `keeperTip`, `max_extra`, `maxFee`) it is a note that names the field; no more than what the transaction already pays the signer, it is the fee taken from the signer's own share. A leftover above them stays a finding. Field names need the program: give its `.sil` next to the baseline (`--baseline-only`, README: Projects). Constructor values count as well as state fields (`maxFee` given at deploy), with the state's field winning when both have the name.
+
+What the outputs leave is not a leftover at all when it is the fee a wallet pays for a transaction of that weight: 100 sompi per gram of its heaviest mass. A spend that verifies a Groth16 proof weighs around 170,000 grams, so its fee is around 0.17 KAS. FEE-02 measures what a covenant's fee allowance leaves above the fee a real spend paid (README: Fees on real transactions).
 
 ### Which keys to list
 

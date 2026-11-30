@@ -55,6 +55,10 @@ pub struct Pin {
     pub contract: String,
     /// One of the KCC-20 reference programs: its witness layout is known.
     pub kcc20: bool,
+    /// Numbers the program was compiled with, by constructor name (`maxFee`),
+    /// when it came from a user's file: with the state's numbers they let a
+    /// report name a leftover after the allowance it falls within.
+    pub ints: Vec<(String, i64)>,
 }
 
 impl Pin {
@@ -141,6 +145,7 @@ pub fn load_templates(json: &str, abi: Arc<SilAbiArtifact>) -> Result<Vec<Pin>> 
         let family = t.get("family").and_then(|f| f.as_str()).unwrap_or("");
         out.push(Pin {
             kcc20: family == "KCC-20 reference",
+            ints: Vec::new(),
             name: name.clone(),
             origin,
             hash,
@@ -164,12 +169,14 @@ pub fn builtin() -> &'static [Pin] {
 }
 
 /// A user's `.sil` file as a pin (its program as compiled here, with the
-/// constructor values the run uses). None when it has no state window.
+/// constructor values the run uses). None when it was not compiled here.
 pub fn from_contract(c: &Contract) -> Option<Pin> {
     let abi = c.artifact.clone()?;
     let (name, ca) = abi.contracts.iter().next()?;
     let span = ca.compiled.state_span;
-    if span.len == 0 || span.offset + span.len > c.bytecode.len() {
+    // A program with no state is recognized too: its redeem script is the
+    // compiled bytes, with an empty window where a state would sit.
+    if span.offset + span.len > c.bytecode.len() {
         return None;
     }
     let prefix = c.bytecode[..span.offset].to_vec();
@@ -184,6 +191,14 @@ pub fn from_contract(c: &Contract) -> Option<Pin> {
         contract: name.clone(),
         abi: Arc::new(abi),
         kcc20: false,
+        ints: c
+            .args
+            .iter()
+            .filter_map(|a| match a.value {
+                ArtifactValue::Int(n) => Some((a.name.clone(), n)),
+                _ => None,
+            })
+            .collect(),
     })
 }
 

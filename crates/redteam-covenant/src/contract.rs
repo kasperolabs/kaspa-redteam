@@ -131,6 +131,30 @@ impl Contract {
         overrides: &BTreeMap<String, String>,
         links: &Links,
     ) -> Result<Self> {
+        Self::load_as(file_name, source, overrides, links, false)
+    }
+
+    /// The program exactly as these values compile it, for recognizing it in
+    /// real transactions: a verifying key the script pushes stays the one given
+    /// (no test key), so the template is the deployed one and real proofs
+    /// verify. Nothing can be searched with it: the tool has no proof for a
+    /// real key.
+    pub fn load_deployed(
+        file_name: &str,
+        source: &str,
+        overrides: &BTreeMap<String, String>,
+        links: &Links,
+    ) -> Result<Self> {
+        Self::load_as(file_name, source, overrides, links, true)
+    }
+
+    fn load_as(
+        file_name: &str,
+        source: &str,
+        overrides: &BTreeMap<String, String>,
+        links: &Links,
+        deployed: bool,
+    ) -> Result<Self> {
         let ast = silverscript_lang::ast::parse_contract_ast(source).map_err(|e| anyhow!("parse error: {e}"))?;
         let mut wallets = Wallets::new();
         let mut secrets = Vec::new();
@@ -167,6 +191,15 @@ impl Contract {
                 None if links.values.contains_key(&p.name) => {
                     let (program, v) = &links.values[&p.name];
                     (ArtifactValue::Bytes(v.clone()), format!("template of {program}"))
+                }
+                // A verifying key the contract takes as a value: without one
+                // given, the tool's test key of the right shape (see `zk`).
+                None if !deployed
+                    && matches!(ty, TypeArtifact::Bytes)
+                    && crate::zk::key_param(source, &p.name).is_some() =>
+                {
+                    let n = crate::zk::key_param(source, &p.name).expect("just checked");
+                    (ArtifactValue::Bytes(crate::zk::test_vk(n)), "the tool's test verifying key".into())
                 }
                 None => match links.p2sh.get(&p.name) {
                     Some((program, redeem)) if matches!(ty, TypeArtifact::FixedBytes { len: 32 }) => {
@@ -225,8 +258,11 @@ impl Contract {
             bail!("expected exactly one contract in the file, found {}", artifact.contracts.len());
         }
         // ZK verifying keys pushed by the script: swapped for the test key, in
-        // the sandbox only, so the test proof passes (see `zk`).
-        let zk_keys = {
+        // the sandbox only, so the test proof passes (see `zk`). Not when the
+        // program is compiled as deployed.
+        let zk_keys = if deployed {
+            0
+        } else {
             let c = artifact.contracts.values_mut().next().unwrap();
             let (swapped, n) = crate::zk::swap_keys(&c.compiled.bytecode);
             if n > 0 {

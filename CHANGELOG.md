@@ -1,5 +1,21 @@
 # Changelog
 
+## Tool 0.18.0 (library 0.11.0)
+
+From a first run on real transactions that each carry a Groth16 proof. They replayed and their proofs verified, but the report took the fee of most of them for value left over, and no attack used the real proofs. Every change is tested on a neutral covenant with a verifying key of the tool's own (`tests/zk_real.rs`); nothing from the transactions of that run is in this repository.
+
+- New pack `zk`, for real transactions that carry a Groth16 proof (`fetch`, or a baseline file). The key in the script stays the real one and the judge checks the real proof. ZK-01 changes the data next to the proof one byte at a time and keeps the proof; ZK-02 puts another real proof of the same program under this data; ZK-03 replays one transaction's proof and data on another coin of the program; ZK-04 re-randomizes the proof, which any Groth16 proof allows, and is always a note. The byte-level attacks run on one transaction of each shape. What the pack cannot test is the circuit.
+- The fee of a heavy transaction is not a leftover. A spend that verifies a proof weighs around 170,000 grams; at 100 sompi per gram its fee is around 0.17 KAS, and more when it makes several small outputs (storage mass). OUT-04 took a plain payment's fee as the measure and reported the rest as "left over to keep", a false finding on every such spend. On real transactions it now compares with the fee a wallet pays for the transaction as it stands (the heaviest of compute, transient and storage mass), notes how many transactions left exactly that, and above it makes the copy pay the relay fee for its own weight first. `Judge::relay_floor` and `Judge::wallet_fee_of` give the numbers.
+- New attack FEE-02, on real transactions anyone may send: how much less an output may carry than it did, and what the sender of a copy could keep of that in an output of its own, beyond the fee the real spend paid. One transaction of each shape. Coins of its own that the sender put in come off first, so a top-up of the covenant is not a gain. A note when the covenant names the allowance (`maxFee`, a tip, a budget) or when it is under 1 KAS a spend; a Low finding above that.
+- Sources next to real transactions are compiled as deployed: the values from `--args` as given and the verifying key as given, with no test key swapped in (`Contract::load_deployed`). Before, a program with a verifying key was never recognized in its own transactions, because the tool's compile carried its test key. With and without `--baseline-only`.
+- Programs with no state are recognized in real transactions too (the redeem script is the compiled bytes). Before, only a program with a state window became a pin.
+- Constructor ints are named in the report next to state fields: a leftover within `maxFee` is a note that names it when `maxFee` is a constructor value, not only when it is a state field.
+- From sources: a contract that takes its verifying key as a constructor value (`g16.verify(vk, proof, input)`, `byte[] vk`) gets the test key of the right shape when no value is given. Before, the default was not a key and the path stayed unexplored ("Nothing tested").
+- For tests of attacks on real proofs: `zk::bound_vk` and `zk::bound_proof`, a key made with known secrets whose proofs commit to their public inputs as a real key's do, and `zk::rerandomized`.
+- README: Real proofs, Fees on real transactions, the new rows of the attack table. BASELINE.md: the fee of a heavy transaction, constructor values as names.
+
+Not changed: scans from sources give the same findings as 0.17.4 on every example, fixture and corpus file.
+
 ## Tool 0.17.4 (library 0.10.2)
 
 From issue #1: two prototype contracts came back "Nothing could be attacked" because of two shapes the search could not build, neither a property of the contracts. Each has a regression test on a neutral contract (`tests/search_reach.rs`, failing on 0.17.3) and an example pair (`examples/inspection_escrow_*.sil`).

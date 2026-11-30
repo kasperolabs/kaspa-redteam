@@ -288,7 +288,10 @@ fn scan(a: &ScanArgs) -> Result<ExitCode> {
             files.push(redteam_covenant::project::ProjectFile { name, source });
         }
         let judge = redteam_covenant::sandbox::Judge::new();
-        let (mut report, _) = project_baselines(a, &files, &overrides, &judge, started)?;
+        let (mut report, _) = project_baselines(a, &files, &overrides, &real_values, &judge, started)?;
+        // Nothing is searched here, so nothing is played: the files are compiled
+        // with the values exactly as given (see `project_baselines`).
+        notes.retain(|n| !n.starts_with("played by the tool") && !n.starts_with("keys from your file are played"));
         notes.push(format!(
             "--baseline-only: {} file(s) used to read the real transactions; the files themselves were not searched or attacked",
             files.len()
@@ -297,7 +300,7 @@ fn scan(a: &ScanArgs) -> Result<ExitCode> {
         return finish(report, &a.common);
     }
     if a.files.len() > 1 {
-        return project(a, &overrides, file_notes);
+        return project(a, &overrides, &real_values, file_notes);
     }
     let short =
         |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
@@ -388,9 +391,20 @@ fn project_baselines(
     a: &ScanArgs,
     files: &[redteam_covenant::project::ProjectFile],
     overrides: &BTreeMap<String, String>,
+    real: &BTreeMap<String, String>,
     judge: &redteam_covenant::sandbox::Judge,
     started: std::time::Instant,
 ) -> Result<(RunReport, Vec<String>)> {
+    // A program on chain was compiled with the real values: the real keys, the
+    // real hash locks, the real verifying key. The search plays those (a test
+    // key it can sign with, a secret it knows, a key its test proof passes),
+    // which changes the script. To recognize the deployed program, compile each
+    // file once more exactly as deployed: the values as given, nothing swapped.
+    let mut as_given = overrides.clone();
+    for (k, v) in real {
+        as_given.insert(k.clone(), v.clone());
+    }
+    let overrides = &as_given;
     let mut partners = Vec::new();
     let mut contracts = Vec::new();
     let mut notes = Vec::new();
@@ -401,7 +415,7 @@ fn project_baselines(
         let l = links.get(i).cloned().unwrap_or_default();
         // Each file gets the values for its own parameters (a project's values file names them all).
         let own = redteam_covenant::project::overrides_for(&f.source, overrides).unwrap_or_default();
-        match redteam_covenant::contract::Contract::load_linked(&f.name, &f.source, &own, &l) {
+        match redteam_covenant::contract::Contract::load_deployed(&f.name, &f.source, &own, &l) {
             Ok(c) => {
                 if let Some(p) = redteam_covenant::known::from_contract(&c) {
                     partners.push(p);
@@ -465,7 +479,12 @@ fn project_baselines(
 
 /// Several files: one project, each contract searched and attacked with its
 /// links to the others, one combined report.
-fn project(a: &ScanArgs, overrides: &BTreeMap<String, String>, file_notes: Vec<String>) -> Result<ExitCode> {
+fn project(
+    a: &ScanArgs,
+    overrides: &BTreeMap<String, String>,
+    real: &BTreeMap<String, String>,
+    file_notes: Vec<String>,
+) -> Result<ExitCode> {
     let started = std::time::Instant::now();
     if let Some(s) = a.deadline {
         redteam_covenant::baseline::set_deadline(started + std::time::Duration::from_secs(s));
@@ -488,7 +507,7 @@ fn project(a: &ScanArgs, overrides: &BTreeMap<String, String>, file_notes: Vec<S
     // Real transactions: one more report, after the files' own.
     let mut report_names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
     if !a.baselines.is_empty() {
-        let (r, names) = project_baselines(a, &files, overrides, &judge, started)?;
+        let (r, names) = project_baselines(a, &files, overrides, real, &judge, started)?;
         reports.push(r);
         report_names.extend(names);
     }

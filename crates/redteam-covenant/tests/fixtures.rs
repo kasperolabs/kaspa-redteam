@@ -26,6 +26,11 @@ fn every_attack_has_fixtures_and_they_behave() {
         if attack.meta().pack == "family" || attack.meta().pack == "borrow" {
             continue;
         }
+        // Attacks on real transactions only (a real proof, the fee a real spend
+        // paid): a fixture is searched from source. tests/zk_real.rs.
+        if attack.meta().pack == "zk" || id == "FEE-02" {
+            continue;
+        }
         let dir = fixtures_dir().join(id);
         let vuln = dir.join("vulnerable.sil");
         let fixed = dir.join("fixed.sil");

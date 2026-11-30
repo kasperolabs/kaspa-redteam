@@ -39,6 +39,11 @@ pub const STAND_IN_VALUE: u64 = SOMPI_PER_KAS;
 pub const BASE_FEE: u64 = 10_000;
 /// DAA score at which sandbox coins were created.
 pub const UTXO_DAA: u64 = 1_000;
+/// What a node asks per gram of a transaction's mass before it relays it
+/// (rusty-kaspa 2.1.0 mempool, `DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE`:
+/// 100,000 sompi per kilogram). Mempool policy, not consensus: a miner may
+/// include less, but nobody else can get such a transaction to a miner.
+pub const RELAY_SOMPI_PER_GRAM: u64 = 100;
 
 /// Runtime state of a stateful covenant: field name to value.
 pub type StateValues = BTreeMap<String, ArtifactValue>;
@@ -432,6 +437,39 @@ impl Judge {
 
     pub fn params(&self) -> &Params {
         &self.params
+    }
+
+    /// The mass a node prices this transaction by (compute mass, or its
+    /// transient byte footprint when that is larger, as the mempool does) and
+    /// the smallest fee it relays it for. A proof check weighs a lot: a spend
+    /// that verifies one Groth16 proof is around 170,000 grams, so its floor is
+    /// around 0.17 KAS where a plain payment's is 0.002.
+    pub fn relay_floor(&self, tx: &Transaction) -> (u64, u64) {
+        let m = self.mass.calc_non_contextual_masses(tx);
+        let grams = m.compute_mass.max(m.normalized_transient(&self.params.block_mass_cofactors()));
+        (grams, grams.saturating_mul(RELAY_SOMPI_PER_GRAM))
+    }
+
+    /// `relay_floor` of the transaction a plan builds to (None: it cannot be built).
+    pub fn relay_floor_of(&self, contract: &Contract, plan: &SpendPlan) -> Option<(u64, u64)> {
+        self.build(contract, plan).ok().map(|b| self.relay_floor(&b.tx))
+    }
+
+    /// What a wallet pays for the transaction a plan builds to: the same rate
+    /// on the heaviest of its masses, storage mass included. The mempool asks
+    /// no fee for storage mass, but wallets pay for it and miners order by it,
+    /// so a spend that makes several small outputs pays more than its relay
+    /// floor without anything being left over. Returns (grams, fee).
+    pub fn wallet_fee_of(&self, contract: &Contract, plan: &SpendPlan) -> Option<(u64, u64)> {
+        let b = self.build(contract, plan).ok()?;
+        let (grams, _) = self.relay_floor(&b.tx);
+        let storage = self
+            .mass
+            .calc_contextual_masses(&PopulatedTransaction::new(&b.tx, b.entries.clone()))
+            .map(|m| m.storage_mass)
+            .unwrap_or(0);
+        let grams = grams.max(storage);
+        Some((grams, grams.saturating_mul(RELAY_SOMPI_PER_GRAM)))
     }
 
     /// The script public key a destination resolves to. `first_state` is the

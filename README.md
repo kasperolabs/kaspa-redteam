@@ -105,6 +105,10 @@ The language still changes, and the tool compiles with the current SilverScript.
 
 What is tested is today's compile. A contract already on chain keeps the bytecode an older compiler made, which may differ; to test exactly what is deployed, give its real transactions with `--baseline`.
 
+A contract that takes its verifying key as a constructor value (`g16.verify(vk, proof, input)` with `byte[] vk`) gets the test key of the right shape when no value is given. A real key given with `--arg vk=0x...` is swapped the same way for the search, since the tool has no proof for it.
+
+With transactions that already happened, the proofs are the real ones and the key stays the one on chain: see [Real proofs](#real-proofs-zk-covenants-in-real-transactions) below.
+
 Argent files (`.ag`) are not SilverScript. A dropped `.ag` gets a plain message instead of a syntax error: compile it with argentc and test the `sil/*.sil` files it generates, together, in one run. An Argent file that only declares an interface for contracts written in SilverScript needs no testing of its own; test those `.sil` files.
 
 ### Real transactions from mainnet or testnet
@@ -125,6 +129,36 @@ kaspa-redteam fetch <txid> --node ws://127.0.0.1:17110 -o real.json   # from you
 - Transactions with no covenant input (plain payments) are left out.
 - The keys that signed a real transaction are not yours to give, so the tool cannot sign again after changing it: a path a signature commits to is only tested for changes that break that signature. Permissionless paths (anyone can spend, given the right outputs) are tested in full, which is where most covenant bugs live.
 - When the covenant under test is unsigned and only a trader signed (a buyer's coin, a seller's KCC-20 cell), the trader's seat goes to the tool's own test key: that key's coins and token cells, the outputs that paid it and the new token cells it got all become the test key's, and the signatures are made again after every change. The covenant's own coins and state are never touched. The trade is kept this way only if consensus still accepts it, and the report says so (`the coins and token cells of key 89f4... (the trader) were given to the tool's attacker key`).
+
+### Real proofs: ZK covenants in real transactions
+
+A fetched transaction that spends a proof-checked covenant carries a real Groth16 proof, and its script carries the real verifying key. Nothing is swapped: the consensus judge checks the proof as the network did. A proof commits to its public inputs and to nothing else in the transaction, so with one real proof in hand everything around it can be changed and judged again. Pack `zk` does that:
+
+- ZK-01 changes the data next to the proof (a journal, an amount, a recipient), one byte at a time across each argument, and keeps the proof. Accepted means the proof does not cover that byte and no other check pins it.
+- ZK-02 puts another real proof of the same program under this transaction's data. Accepted means the key does not tie a proof to its inputs.
+- ZK-03 takes the proof and data of one transaction to another coin of the same program, with either transaction's outputs. Accepted means nothing in the statement names the coin or the state it was made for.
+- ZK-04 re-randomizes the proof: other bytes, same statement. This is always accepted, for any Groth16 proof, and is reported as a note. It matters only to code that identifies a proof by its bytes or their hash.
+
+Give two or more transactions of the same program for ZK-02 and ZK-03. The byte-level attacks run on one transaction of each shape (same program, same argument sizes, same number of inputs and outputs) and the report says how many were not repeated.
+
+```
+kaspa-redteam fetch <txid>:first <txid>:second -o real.json
+kaspa-redteam --baseline real.json                                   # no sources needed
+kaspa-redteam Vault.sil --args deploy.json --baseline real.json --baseline-only   # with names
+```
+
+With sources next to the transactions, `--baseline-only` compiles each file as deployed: with the values from `--args` and with the verifying key as given, not the test key, so the program is recognized by its template hash and the report can name its numbers (`maxFee`). Programs with no state are recognized too. Without `--baseline-only` the files are also searched and attacked from source, with the test key, as in [ZK covenants](#zk-covenants).
+
+What this does not test is the circuit: a valid proof of a wrong statement passes every check here.
+
+### Fees on real transactions
+
+A spend that verifies a proof is heavy: around 170,000 grams where a plain payment is around 2,000. The mempool relays a transaction for 100 sompi per gram of its compute mass (or its transient mass, when that is larger), and wallets pay the same rate on its storage mass too, so the fee for such a spend is around 0.17 KAS, and more when it makes several small outputs. On real transactions the tool measures against those numbers instead of a plain payment's fee:
+
+- OUT-04 does not report what the outputs leave when that is the fee a wallet pays for the transaction as it stands. The report notes how many transactions that was, with the weight and fee of one. Above it, the copy the attack builds still pays the relay fee for its own weight before anything counts as kept.
+- FEE-02 measures how much less an output may carry than it did, one transaction of each shape (same number of inputs and outputs, same fee), and reports what the sender of a copy could keep in an output of its own: what the script allows beyond the fee the real spend paid, after the relay fee for the heavier copy and after any coins of its own the sender put in (a top-up is not a gain). It is a note when the covenant names the allowance (`maxFee`, a tip, a budget; needs the sources) or when it is under 1 KAS a spend, and a finding above that.
+
+The judge does not apply the block mass limit (500,000 grams a block), so a hostile transaction heavier than a block would still count as accepted.
 
 ### Known programs: KCC-20 cells in real transactions
 
@@ -155,7 +189,7 @@ The report starts with the links it found, so you can check it understood the pr
 
 With `--baseline` (or real transactions) next to several files, each file is attacked as above and the transactions get one more report, `real.json (real transactions)`. Every file with a state window becomes a known program for them (its template hash as compiled with the values given), and the file whose program is a covenant input under test labels that report. A deployed program matches only with the constructor values it was deployed with (`--args`).
 
-`--baseline-only` skips the files' own search and attacks: the files are only used to read the real transactions (which program each coin runs, and its state by field name), so a harness dump of thousands of transactions runs in seconds per file. `kaspa-redteam orders/*.sil token.sil --baseline-only --baseline dump.json`. With the state named, a leftover the covenant names as a tip, fee or budget is reported as a note that names the field (BASELINE.md: What the signer pays is the signer's).
+`--baseline-only` skips the files' own search and attacks: the files are only used to read the real transactions (which program each coin runs, and its state by field name), so a harness dump of thousands of transactions runs in seconds per file. `kaspa-redteam orders/*.sil token.sil --baseline-only --baseline dump.json`. The files are compiled as deployed for this: the values from `--args` as given (a key or hash lock is not replaced by one the tool plays) and a verifying key as given (no test key). With the state named, a leftover the covenant names as a tip, fee or budget is reported as a note that names the field (BASELINE.md: What the signer pays is the signer's).
 
 - **template by name**: a `byte[32]` parameter named after another file (`kcc20_template`, `gen__init_bridge_mint_template`) gets that program's real template hash.
 - **template by abbreviated name**: `ASK_TPL` is the template hash of the project's `...Ask` program, `COND_BID_TPL` of `...CondBid`, and `ASK_PRE` / `ASK_SUF` (or `_PREFIX` / `_SUFFIX`) are its prefix and suffix lengths. The words of the name before `TPL` must end the other contract's name; the closest one wins (`BUY_TPL` is `ShopBuy`, not `ShopCondBuy`), and only when exactly one file is closest. A name with `token` or `tok` in it (`tokenTplHash`) is left to the token rule: with one token program in the project, it is that program's template. Example: `fixtures/project-links/`.
@@ -293,6 +327,11 @@ The attacker holds only their own key, reads the chain and the mempool (so a sec
 | BOR-06 | borrow | A borrow without the borrow key | The borrow key or hash-chain link is not checked |
 | BOR-07 | borrow | A borrow rewrites the borrow settings | The borrow scheme or guard can change on a borrow |
 | FEE-01 | fees | Outputs halved, rest to fee | No bound on the fee |
+| FEE-02 | fees | Keep what the fee allowance leaves | A fee ceiling wider than the spend needs (real transactions) |
+| ZK-01 | zk | Change the data, keep the proof | Data the script reads but the proof does not cover (real transactions) |
+| ZK-02 | zk | Another real proof under this data | A verifying key that does not tie a proof to its public inputs (real transactions) |
+| ZK-03 | zk | Replay a proof on another coin | A statement that does not name the coin or state it was made for (real transactions) |
+| ZK-04 | zk | The same statement, a different proof | Nothing in the covenant; a note for code that identifies proofs by their bytes |
 | IN-01 | inputs | Second covenant coin, shared outputs | Checks not tied to the active input |
 | IN-02 | inputs | Attacker coin at input 0 | Values read from `tx.inputs[0]` instead of `this.activeInputIndex` |
 | MINE-01 | mining | Coinbase inflated by 1 sompi | Reward not checked (simnet) |
