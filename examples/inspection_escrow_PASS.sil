@@ -1,0 +1,32 @@
+// Trade escrow released by an inspector's signed report, correct. Expected: PASS.
+// The inspector signs a message the contract builds itself: the shipment, the
+// report, and this very coin (its outpoint). Nobody signs the transaction: the
+// money can only go to the supplier's address, or back to the importer's after
+// the timeout, each pinned by the hash of its script.
+pragma silverscript ^0.1.0;
+
+contract InspectionEscrow(
+    byte[32] supplierSpkHash,
+    byte[32] importerSpkHash,
+    pubkey inspector,
+    byte[32] shipmentId,
+    int timeout,
+    int maxFee
+) {
+    entry release(datasig report, byte[32] reportHash) {
+        require(tx.inputs.length == 1);
+        byte[] message = byte[](shipmentId) + byte[](reportHash) + byte[](tx.inputs[0].outpointTxId) + byte[](tx.inputs[0].outpointIndex as byte[4]);
+        require(checkMsgSig(report, blake2b(message), inspector));
+        require(tx.outputs.length == 1);
+        require(blake2b(tx.outputs[0].scriptPubKey) == supplierSpkHash);
+        require(tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value - maxFee);
+    }
+
+    entry refund() {
+        require(this.ageDaa >= timeout);
+        require(tx.inputs.length == 1);
+        require(tx.outputs.length == 1);
+        require(blake2b(tx.outputs[0].scriptPubKey) == importerSpkHash);
+        require(tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value - maxFee);
+    }
+}

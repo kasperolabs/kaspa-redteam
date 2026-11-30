@@ -143,7 +143,10 @@ impl Contract {
             let ty = parse_type(&type_name).with_context(|| format!("constructor `{}`", p.name))?;
             let (value, origin) = match overrides.get(&p.name) {
                 Some(raw) => {
-                    let v = parse_override(raw, &ty, &mut wallets).with_context(|| format!("--arg {}", p.name))?;
+                    let v = match script_hash_override(source, &p.name, raw, &ty, &mut wallets) {
+                        Some(v) => v.with_context(|| format!("--arg {}", p.name))?,
+                        None => parse_override(raw, &ty, &mut wallets).with_context(|| format!("--arg {}", p.name))?,
+                    };
                     // Your own address of another contract: paid to as given.
                     if let ArtifactValue::Bytes(h) = &v {
                         if h.len() == 32 && matches!(hash_use(source, &p.name), HashUse::P2shTarget) {
@@ -568,6 +571,9 @@ enum HashUse {
     /// Used as a key itself (`pubkey(owner)`), or named like one.
     Key,
     PubkeyBlake2b,
+    /// The hash of a payment script: `blake2b(tx.outputs[0].scriptPubKey) == h`
+    /// pins a recipient by the hash of its whole script public key.
+    ScriptHash(MsgHash),
     /// The digest a message signature is checked against
     /// (`checkMsgSig(sig, cancelDigest, user)`): the hash of a message a key signs.
     SignedDigest,
@@ -589,6 +595,7 @@ pub fn param_hint(source: &str, name: &str, ty: &str) -> (Option<&'static str>, 
             HashUse::P2shTarget => (Some("p2sh"), "script hash of another contract: paste its kaspa:p… address".into()),
             HashUse::Key => (None, "a key: a kaspa:q… address or 32 bytes of hex".into()),
             HashUse::PubkeyBlake2b => (None, "hash of a key".into()),
+            HashUse::ScriptHash(_) => (None, "hash of an address's payment script: @name for a test key's, or 64 hex".into()),
             HashUse::SignedDigest => (None, "hash of a message a key signs (64 hex)".into()),
             _ if n.contains("template") => (None, "template hash of a contract program (64 hex)".into()),
             _ if n.contains("covid") || n.contains("covenant") || n.ends_with("id") => (None, "covenant id (64 hex)".into()),
@@ -626,6 +633,9 @@ pub fn played_by_tool(source: &str, name: &str) -> Option<&'static str> {
     match hash_use(source, name) {
         HashUse::Key => Some("key"),
         HashUse::PubkeyBlake2b => Some("key hash"),
+        // A real value names a script the tool does not have, so it could not
+        // build the output that pays it: it plays a test key's address instead.
+        HashUse::ScriptHash(_) => Some("script hash"),
         HashUse::SignedDigest => None,
         // Only a value the script actually hashes against is a lock; any other
         // byte[32] (an id, a template, a commitment) is the user's to give.
@@ -664,7 +674,9 @@ fn hash_use(source: &str, name: &str) -> HashUse {
             }
         })
     });
-    if any("ScriptPubKeyP2SH(") {
+    if let Some(h) = script_hash_use(source, name) {
+        HashUse::ScriptHash(h)
+    } else if any("ScriptPubKeyP2SH(") {
         HashUse::P2shTarget
     } else if digest_of_msg_sig {
         HashUse::SignedDigest
@@ -681,6 +693,77 @@ fn hash_use(source: &str, name: &str) -> HashUse {
     } else {
         HashUse::SecretSha256
     }
+}
+
+/// The hash function when `name` is compared with the hash of a script public
+/// key: `blake2b(tx.outputs[0].scriptPubKey) == name`, the same with `sha256`,
+/// with the sides swapped, with an input's script, with a P2PK script built in
+/// place (`blake2b(byte[](new ScriptPubKeyP2PK(pk)))`), or through a local name
+/// (`byte[32] h = blake2b(tx.outputs[0].scriptPubKey); require(h == name);`).
+pub fn script_hash_use(source: &str, name: &str) -> Option<MsgHash> {
+    let of_script = |inner: &str| inner.contains(".scriptPubKey") || inner.contains("ScriptPubKeyP2PK(");
+    let kind = |l: &str, at: usize| if l[at..].starts_with("sha256") { MsgHash::Sha256 } else { MsgHash::Blake2b };
+    let word = |l: &str, w: &str| {
+        l.match_indices(w).any(|(i, _)| {
+            l[..i].chars().next_back().is_none_or(|c| !is_ident_char(c))
+                && l[i + w.len()..].chars().next().is_none_or(|c| !is_ident_char(c))
+        })
+    };
+    let lines: Vec<&str> = source.lines().map(|l| l.split("//").next().unwrap_or("")).collect();
+    // Local names that hold the hash of a script.
+    let mut locals: Vec<(String, MsgHash)> = Vec::new();
+    for l in &lines {
+        let Some(eq) = l.find('=') else { continue };
+        if l[eq..].starts_with("==") || l[..eq].ends_with(['!', '<', '>']) {
+            continue;
+        }
+        let Some(var) = l[..eq].split_whitespace().last().filter(|v| v.chars().all(is_ident_char)) else { continue };
+        let rhs = &l[eq + 1..];
+        if let Some((at, a, b)) = hash_call_spans(rhs).into_iter().find(|(_, a, b)| of_script(&rhs[*a..*b])) {
+            let _ = (a, b);
+            locals.push((var.to_string(), kind(rhs, at)));
+        }
+    }
+    for l in lines.iter().filter(|l| l.contains("==") && word(l, name)) {
+        if compares_to_hash(l, name) {
+            if let Some((at, _, _)) = hash_call_spans(l).into_iter().find(|(_, a, b)| of_script(&l[*a..*b])) {
+                return Some(kind(l, at));
+            }
+        }
+        if let Some((_, h)) = locals.iter().find(|(v, _)| v != name && word(l, v)) {
+            return Some(*h);
+        }
+    }
+    None
+}
+
+/// A script public key as a script reads it (`tx.outputs[i].scriptPubKey`):
+/// two version bytes, then the script.
+pub fn spk_bytes(spk: &kaspa_consensus_core::tx::ScriptPublicKey) -> Vec<u8> {
+    let mut v = spk.version().to_le_bytes().to_vec();
+    v.extend_from_slice(spk.script());
+    v
+}
+
+/// `--arg` values for a script-hash parameter: `@alice` on a parameter the
+/// source compares with the hash of a script, or `spkhash(@alice)` on any
+/// `byte[32]`, is the hash of that test key's pay-to-pubkey script, so a path
+/// that pins its recipient that way pays @alice. None: not such a value.
+fn script_hash_override(source: &str, name: &str, raw: &str, ty: &TypeArtifact, w: &mut Wallets) -> Option<Result<ArtifactValue>> {
+    if !matches!(ty, TypeArtifact::FixedBytes { len: 32 }) {
+        return None;
+    }
+    let raw = raw.trim();
+    let detected = script_hash_use(source, name);
+    let label = match raw.strip_prefix("spkhash(").and_then(|r| r.strip_suffix(')')) {
+        Some(inner) => match inner.trim().strip_prefix('@') {
+            Some(l) if !l.is_empty() => l,
+            _ => return Some(Err(anyhow!("spkhash(...) takes a test key: spkhash(@alice)"))),
+        },
+        None => raw.strip_prefix('@').filter(|_| detected.is_some())?,
+    };
+    let i = w.party(label);
+    Some(Ok(ArtifactValue::Bytes(detected.unwrap_or(MsgHash::Blake2b).digest(&spk_bytes(&w.parties[i].p2pk())).to_vec())))
 }
 
 /// `int_default`, adjusted by how the source uses time and running totals.
@@ -772,6 +855,13 @@ fn default_value(
             HashUse::PubkeyBlake2b => {
                 let i = w.party(name);
                 (ArtifactValue::Bytes(blake2b(&w.parties[i].xonly())), format!("blake2b(party:{name})"))
+            }
+            // The address of a test key of the same name, so the path that
+            // pays it can be explored and the report can say who was paid.
+            HashUse::ScriptHash(h) => {
+                let i = w.party(name);
+                let f = if h == MsgHash::Sha256 { "sha256" } else { "blake2b" };
+                (ArtifactValue::Bytes(h.digest(&spk_bytes(&w.parties[i].p2pk())).to_vec()), format!("{f}(p2pk-script(party:{name}))"))
             }
             // Any 32 bytes work: the signer signs the digest itself. The hash of a
             // test text stands in for the real message (a KIP-5 cancel text).
@@ -921,6 +1011,52 @@ mod tests {
             parse_type("pubkey[3]").unwrap(),
             TypeArtifact::FixedArray { item: Box::new(TypeArtifact::Pubkey), len: 3 }
         );
+    }
+}
+
+#[cfg(test)]
+mod script_hash_tests {
+    use super::*;
+
+    #[test]
+    fn a_value_compared_with_the_hash_of_a_script_is_a_script_hash() {
+        let direct = "contract C(byte[32] refundSpkHash) {\n    entry r() {\n        require(blake2b(tx.outputs[0].scriptPubKey) == refundSpkHash);\n    }\n}";
+        assert_eq!(script_hash_use(direct, "refundSpkHash"), Some(MsgHash::Blake2b));
+        assert_eq!(played_by_tool(direct, "refundSpkHash"), Some("script hash"));
+        let swapped = "contract C(byte[32] h) {\n    entry r() {\n        require(h == sha256(tx.outputs[1].scriptPubKey));\n    }\n}";
+        assert_eq!(script_hash_use(swapped, "h"), Some(MsgHash::Sha256));
+        let local = "contract C(byte[32] payeeA, byte[32] payeeB) {\n    entry r() {\n        byte[32] payeeHash = blake2b(tx.outputs[0].scriptPubKey);\n        require(payeeHash == payeeA || payeeHash == payeeB);\n    }\n}";
+        assert_eq!(script_hash_use(local, "payeeA"), Some(MsgHash::Blake2b));
+        assert_eq!(script_hash_use(local, "payeeB"), Some(MsgHash::Blake2b));
+        // A key hash and a hash lock stay what they were, whatever the name says.
+        let key = "contract C(byte[32] ownerSpkHash) {\n    entry r(pubkey pk) {\n        require(blake2b(byte[](pk)) == ownerSpkHash);\n    }\n}";
+        assert_eq!(script_hash_use(key, "ownerSpkHash"), None);
+        let lock = "contract C(byte[32] lockHash) {\n    entry r(byte[] s) {\n        require(sha256(s) == lockHash);\n    }\n}";
+        assert_eq!(script_hash_use(lock, "lockHash"), None);
+        // A word in a comment decides nothing.
+        let comment = "contract C(\n    byte[32] note // blake2b(tx.outputs[0].scriptPubKey) == note\n) {\n    entry r() {\n        require(tx.outputs.length == 1);\n    }\n}";
+        assert_eq!(script_hash_use(comment, "note"), None);
+    }
+
+    #[test]
+    fn a_party_given_for_a_script_hash_is_the_hash_of_its_address() {
+        let src = "contract C(byte[32] refundSpkHash) {\n    entry r() {\n        require(blake2b(tx.outputs[0].scriptPubKey) == refundSpkHash);\n    }\n}";
+        let ty = TypeArtifact::FixedBytes { len: 32 };
+        let mut w = Wallets::new();
+        let at = script_hash_override(src, "refundSpkHash", "@alice", &ty, &mut w).unwrap().unwrap();
+        let named = script_hash_override(src, "refundSpkHash", "spkhash(@alice)", &ty, &mut w).unwrap().unwrap();
+        let i = w.party("alice");
+        let alice = w.parties[i].clone();
+        let mut script = vec![0u8, 0u8, 0x20];
+        script.extend_from_slice(&alice.xonly());
+        script.push(0xac);
+        assert_eq!(at, ArtifactValue::Bytes(blake2b(&script)));
+        assert_eq!(named, at);
+        // Hex and addresses go the usual way; `@alice` on any other parameter is her key.
+        assert!(script_hash_override(src, "refundSpkHash", "0x11", &ty, &mut w).is_none());
+        assert!(script_hash_override(src, "other", "@alice", &ty, &mut w).is_none());
+        assert!(script_hash_override(src, "other", "spkhash(@alice)", &ty, &mut w).is_some());
+        assert!(script_hash_override(src, "refundSpkHash", "spkhash(alice)", &ty, &mut w).unwrap().is_err());
     }
 }
 

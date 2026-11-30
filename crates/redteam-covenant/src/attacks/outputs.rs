@@ -261,6 +261,8 @@ impl CovenantAttack for Out04 {
             plan.outputs.push(OutputSpec::new(take, Dest::Key(KeyRef::Attacker)));
             let who = if b.secrets.is_empty() {
                 "anyone".to_string()
+            } else if let Some(r) = crate::readings(&b.secrets) {
+                format!("whoever holds {r} (and anyone who copies it from the mempool)")
             } else {
                 format!("whoever knows the secret behind {} (and anyone who copies it from the mempool)", b.secrets.join(" + "))
             };

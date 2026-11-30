@@ -249,14 +249,22 @@ fn scan(a: &ScanArgs) -> Result<ExitCode> {
     for kv in &a.args {
         let Some((k, v)) = kv.split_once('=') else { continue };
         let (k, v) = (k.trim(), v.trim());
-        if v.starts_with('@') {
+        if v.starts_with('@') || v.starts_with("spkhash(@") {
             continue;
         }
         for f in &a.files {
             let Ok(src) = std::fs::read_to_string(f) else { continue };
-            if redteam_covenant::contract::played_by_tool(&src, k) == Some("hash lock") {
+            let played = redteam_covenant::contract::played_by_tool(&src, k);
+            if played == Some("hash lock") {
                 file_notes.push(format!(
                     "`{k}` from --arg is used exactly as given, so the tool has no secret behind it: a path that needs the secret stays unexplored. Leave it out, or give it in --args, to have the tool play it."
+                ));
+                break;
+            }
+            // The hash of a payment script: only the script itself can be paid.
+            if played == Some("script hash") {
+                file_notes.push(format!(
+                    "`{k}` from --arg is used exactly as given, so the tool has no script behind that hash and cannot build the output that pays it: a path that pays it stays unexplored. Leave it out, or give {k}=@name, to pay a test key's address."
                 ));
                 break;
             }

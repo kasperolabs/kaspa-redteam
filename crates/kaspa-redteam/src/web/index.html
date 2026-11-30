@@ -357,7 +357,7 @@ kaspa-redteam vault.sil -v</pre>
   // ---- constructor values --------------------------------------------------
   // Rows come from the contract itself (names, types, the tool's value). A row
   // the user edits becomes theirs; the rest stay test values.
-  const PLAYED = { "key": "test key, played by the tool", "key hash": "hash of a test key, played by the tool", "hash lock": "hash of a test secret, played by the tool" };
+  const PLAYED = { "key": "test key, played by the tool", "key hash": "hash of a test key, played by the tool", "hash lock": "hash of a test secret, played by the tool", "script hash": "hash of a test key's address script, played by the tool" };
   let paramsTimer = 0;
   function allFiles() {
     return state.source.trim() ? [{ filename: state.name || "contract.sil", source: state.source }].concat(state.more.map(f => ({ filename: f.name, source: f.source }))) : [];
@@ -457,10 +457,11 @@ kaspa-redteam vault.sil -v</pre>
       });
       const played = state.params.filter(p => p.file === file && p.played);
       if (played.length) {
-        const keys = played.filter(p => p.played !== "hash lock").map(p => p.name), locks = played.filter(p => p.played === "hash lock").map(p => p.name);
+        const keys = played.filter(p => p.played !== "hash lock" && p.played !== "script hash").map(p => p.name), locks = played.filter(p => p.played === "hash lock").map(p => p.name), scripts = played.filter(p => p.played === "script hash").map(p => p.name);
         const parts = [];
         if (keys.length) parts.push(`${keys.map(esc).map(n => `<code>${n}</code>`).join(", ")} (test ${keys.length > 1 ? "keys" : "key"})`);
         if (locks.length) parts.push(`${locks.map(esc).map(n => `<code>${n}</code>`).join(", ")} (hash of a test secret)`);
+        if (scripts.length) parts.push(`${scripts.map(esc).map(n => `<code>${n}</code>`).join(", ")} (hash of a test key's address script)`);
         h += `<div class="hint" style="padding:8px 0">Played by the tool: ${parts.join("; ")}.</div>`;
       }
     });

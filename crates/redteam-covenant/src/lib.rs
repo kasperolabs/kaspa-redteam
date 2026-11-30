@@ -45,6 +45,14 @@ pub fn kas(sompi: u64) -> String {
     }
 }
 
+/// When everything a path asks for is a signed reading (no hash-lock secret):
+/// "a reading signed by oracle", for the spend map and the reports. A reading
+/// is held, not known: whoever has seen it can use it.
+pub fn readings(secrets: &[String]) -> Option<String> {
+    (!secrets.is_empty() && secrets.iter().all(|s| s.starts_with("reading signed by ")))
+        .then(|| secrets.iter().map(|s| format!("a {s}")).collect::<Vec<_>>().join(" and "))
+}
+
 /// Who an output pays, in words.
 pub fn dest_label(c: &Contract, d: &Dest) -> String {
     match d {
@@ -86,6 +94,8 @@ pub fn spend_map(c: &Contract, paths: &[PathStatus]) -> serde_json::Value {
                     } else if !b.secrets.is_empty() {
                         if b.secrets.iter().any(|s| s.contains("test proof")) {
                             "anyone holding a valid proof, which every spend reveals (the tool used its test proof; no transaction signature)".to_string()
+                        } else if let Some(r) = readings(&b.secrets) {
+                            format!("anyone holding {r} (no transaction signature)")
                         } else {
                             format!("anyone who knows the secret behind {} (no transaction signature)", b.secrets.join(" + "))
                         }

@@ -412,6 +412,7 @@ fn search_layouts(
                             }
                         }
                         if verdict.accepted() {
+                            let plan = settled(judge, contract, plan);
                             let lock = if t.lock_time > 0 {
                                 Some(bisect_lock(contract, judge, &plan, "lock_time", t.lock_time))
                             } else if t.sequence > 0 {
@@ -562,21 +563,22 @@ fn candidates(
             out
         }
         TypeArtifact::Datasig => {
-            let Some(arg) = msg_arg else {
-                return Err("data signature with no byte[] message argument to sign".into());
-            };
-            if c.msg_candidates.is_empty() {
-                return Err("data signature, but no message shape could be read from the script".into());
-            }
             let keys = if parties.is_empty() { vec![KeyRef::Attacker] } else { parties };
-            keys.iter()
-                .map(|k| {
+            // A message argument the script hashes: sign candidates for it.
+            let mut out: Vec<(ArgRecipe, Option<String>)> = Vec::new();
+            if let (Some(arg), false) = (msg_arg, c.msg_candidates.is_empty()) {
+                out.extend(keys.iter().map(|k| {
                     (
                         ArgRecipe::DataSigOf { key: *k, arg, hash: c.msg_hash },
                         Some(format!("reading signed by {}", c.wallets.label(*k))),
                     )
-                })
-                .collect()
+                }));
+            }
+            // A message the script builds itself (from constructor values, other
+            // arguments, the coin's outpoint): there is nothing to guess, the
+            // script computes the digest and the signer signs that.
+            out.extend(keys.iter().take(3).map(|k| in_script_reading(c, *k)));
+            out
         }
         TypeArtifact::Pubkey => {
             let mut out: Vec<_> =
@@ -613,6 +615,12 @@ fn candidates(
                     }
                 }
                 return Ok(out);
+            }
+            // The same signature over a digest the script computes
+            // (`checkMsgSig(datasig(voucher), blake2b(message), agent)`).
+            if !msg_sig_calls(body, param).is_empty() {
+                let keys = if parties.is_empty() { vec![KeyRef::Attacker] } else { parties.clone() };
+                return Ok(keys.iter().take(3).map(|k| in_script_reading(c, *k)).collect());
             }
             // A ZK covenant: the test proof for the proof argument, and journals
             // that carry a party's key (the usual recipient field) for the journal.
@@ -771,7 +779,24 @@ fn pinned_input_owners(c: &Contract, text: &str) -> Vec<(usize, usize)> {
 /// hash of an argument.
 fn signed_digests(c: &Contract, body: &str, param: &str) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
-    for line in body.lines().filter(|l| mentions(l, param)) {
+    for d in msg_sig_calls(body, param) {
+        let d = d.strip_prefix("byte[32](").and_then(|x| x.strip_suffix(')')).unwrap_or(&d).trim();
+        let from_arg = c.args.iter().find(|a| a.name == d).map(|a| a.value.clone());
+        let from_state = c.initial_state.as_ref().and_then(|s| s.get(d).cloned());
+        if let Some(ArtifactValue::Bytes(b)) = from_arg.or(from_state) {
+            if b.len() == 32 && !out.contains(&b) {
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
+/// The digest expression of every `checkMsgSig(param, digest, key)` or
+/// `checkMsgSig(datasig(param), digest, key)` in `body`.
+fn msg_sig_calls(body: &str, param: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in body.lines().map(|l| l.split("//").next().unwrap_or("")).filter(|l| mentions(l, param)) {
         let Some(at) = line.find("checkMsgSig(") else { continue };
         // Split the call's arguments at top-level commas.
         let mut args: Vec<String> = vec![String::new()];
@@ -793,20 +818,32 @@ fn signed_digests(c: &Contract, body: &str, param: &str) -> Vec<Vec<u8>> {
             continue;
         }
         let sig = args[0].trim();
-        if sig != param && sig != format!("datasig({param})") {
-            continue;
-        }
-        let d = args[1].trim();
-        let d = d.strip_prefix("byte[32](").and_then(|x| x.strip_suffix(')')).unwrap_or(d).trim();
-        let from_arg = c.args.iter().find(|a| a.name == d).map(|a| a.value.clone());
-        let from_state = c.initial_state.as_ref().and_then(|s| s.get(d).cloned());
-        if let Some(ArtifactValue::Bytes(b)) = from_arg.or(from_state) {
-            if b.len() == 32 && !out.contains(&b) {
-                out.push(b);
-            }
+        if sig == param || sig == format!("datasig({param})") {
+            out.push(args[1].trim().to_string());
         }
     }
     out
+}
+
+/// A reading by `key` over the message the script builds (see `ArgRecipe::MsgSig`).
+fn in_script_reading(c: &Contract, key: KeyRef) -> (ArgRecipe, Option<String>) {
+    (ArgRecipe::MsgSig { key, digest: None }, Some(format!("reading signed by {}", c.wallets.label(key))))
+}
+
+/// An accepted spend as the attacks get it: a reading over a message the
+/// script built keeps the digest its signer signed for this transaction, so a
+/// changed transaction carries the same reading (a copy from the mempool)
+/// instead of a new one made for it, which only the signer could make.
+fn settled(judge: &Judge, contract: &Contract, plan: SpendPlan) -> SpendPlan {
+    if !plan.inputs.iter().any(
+        |i| matches!(i, InputSpec::Covenant { args, .. } if args.iter().any(|a| matches!(a, ArgRecipe::MsgSig { digest: None, .. }))),
+    ) {
+        return plan;
+    }
+    match judge.build(contract, &plan) {
+        Ok(b) => plan.with_readings(&b.readings),
+        Err(_) => plan,
+    }
 }
 
 /// Cartesian product ordered by total rank: every parameter's best candidate
@@ -1082,6 +1119,13 @@ fn pinned_shapes(c: &Contract, body: &str, total: u64) -> Vec<Vec<OutputSpec>> {
     };
     for line in body.lines() {
         let l = line.trim();
+        // A recipient pinned by the hash of its script
+        // (`require(blake2b(tx.outputs[0].scriptPubKey) == refundSpkHash)`): the
+        // party whose address that constructor value is the hash of.
+        if let Some((i, p)) = hash_pinned_output(c, l) {
+            add(&mut dest, i, Dest::Key(KeyRef::Party(p)));
+            continue;
+        }
         let Some(rest) = l.strip_prefix("require(tx.outputs[") else { continue };
         let Some((idx, rest)) = rest.split_once(']') else { continue };
         let Ok(i) = idx.trim().parse::<usize>() else { continue };
@@ -1191,6 +1235,29 @@ fn pinned_shapes(c: &Contract, body: &str, total: u64) -> Vec<Vec<OutputSpec>> {
         }
     }
     shapes
+}
+
+/// `require(blake2b(tx.outputs[N].scriptPubKey) == NAME)` (or `sha256`), with
+/// NAME a constructor value that is the hash of a party's pay-to-pubkey script:
+/// the output index and that party.
+fn hash_pinned_output(c: &Contract, line: &str) -> Option<(usize, usize)> {
+    let l = line.split("//").next().unwrap_or("").trim();
+    let rest = l.strip_prefix("require(")?;
+    let rest = rest.strip_prefix("blake2b(").or_else(|| rest.strip_prefix("sha256("))?;
+    let rest = rest.strip_prefix("tx.outputs[")?;
+    let (idx, rest) = rest.split_once(']')?;
+    let i = idx.trim().parse::<usize>().ok()?;
+    let name = rest.strip_prefix(".scriptPubKey)")?.trim_start().strip_prefix("==")?;
+    let name = name.trim().trim_end_matches(';').trim_end_matches(')').trim();
+    Some((i, script_hash_party(c, name)?))
+}
+
+/// The party whose pay-to-pubkey script hashes to constructor value `name`,
+/// with the hash the source compares it with.
+pub(crate) fn script_hash_party(c: &Contract, name: &str) -> Option<usize> {
+    let h = crate::contract::script_hash_use(&c.source, name)?;
+    let ArtifactValue::Bytes(want) = &c.args.iter().find(|a| a.name == name)?.value else { return None };
+    c.wallets.parties.iter().position(|w| h.digest(&crate::contract::spk_bytes(&w.p2pk())).as_slice() == want.as_slice())
 }
 
 fn generic_shapes(
@@ -1418,6 +1485,7 @@ fn search_cospend(
             let plan = SpendPlan::simple(vec![lead_input.clone(), me], outs.clone(), 0, pov_daa, block_time);
             let (v, _) = judge.run(contract, &plan);
             if v.accepted() {
+                let plan = settled(judge, contract, plan);
                 let signers = plan.signers();
                 return Some(Baseline { plan, signers, secrets: secrets.clone(), lock: None, variants: vec![] });
             }

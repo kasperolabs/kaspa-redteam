@@ -14,6 +14,7 @@ Small contracts in the shapes that came first on other chains, each in a broken 
 | `name_registry` | One coin per name, owner in state | ST-01: anyone can rewrite the owner |
 | `doordash_escrow` | Delivery escrow released by a PIN, split four ways | IN-01, OUT-04: two deposits pay out once; the excess goes to whoever releases |
 | `milestone_escrow` | Pays a milestone and moves the rest to the next stage's contract; the client stops it with a signed message or with a coin of their own | OUT-01: the next stage's output is checked for its amount, not its address |
+| `inspection_escrow` | Trade escrow released by an inspector's signed report over a message the contract builds; recipients pinned by script hash | IN-01: the report names the shipment, not the coin, so one report releases two deposits and the second is left to the miner |
 | `zk_payout` | Pays out on a RISC Zero proof | SEC-01: the proof is not bound to the recipient, so it can be copied from the mempool |
 | `leaky_vault` | Every classic bug in one file | all ten covenant attacks |
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## Tool 0.17.4 (library 0.10.2)
+
+From issue #1: two prototype contracts came back "Nothing could be attacked" because of two shapes the search could not build, neither a property of the contracts. Each has a regression test on a neutral contract (`tests/search_reach.rs`, failing on 0.17.3) and an example pair (`examples/inspection_escrow_*.sil`).
+
+- A reading over a message the contract builds itself: `checkMsgSig(proof, blake2b(message), verifier)` with `message` put together in the entry from constructor values, another argument and the spent coin's outpoint, and no `byte[]` argument carrying it. Before, the path stopped at "data signature with no byte[] message argument to sign". Now nothing is guessed: the input runs once with a placeholder where the signature goes, the tool reads the digest the script's own `OpCheckSigFromStack` compares it with, and the party the source names signs that. The same works for a signature carried as bytes (`datasig(voucher)`), and as a second try after message candidates when there is a `byte[]` argument.
+- That reading stays the one its signer made. Once a spend is accepted, its digest is fixed; every attack carries the same signature, as a copy from the mempool would. A message that names the coin (its outpoint), the outputs or an amount therefore protects what it names: a second coin spent next to the first asks for a reading over its own outpoint and is rejected, where a reading that names only an order id releases both (IN-01, the `_FAIL` example). ORC-04, the attacker signing with its own key, signs again for each transaction.
+- A recipient pinned by the hash of its script: `require(blake2b(tx.outputs[0].scriptPubKey) == refundSpkHash)`, with `sha256`, with the sides swapped, or through a local name next to an allow list (`payeeHash == payeeA || payeeHash == payeeB`). Before, such a value was taken for a key hash (or a hash lock), no output could ever match, and the path was unexplored. Now it is the hash of a test key's pay-to-pubkey script, the key named after the parameter, and the search pays that address. In `--args` and on the web form it is played by the tool like a key hash; `--arg refundSpkHash=0x...` is used as given, with a note that the tool has no script to pay behind it.
+- `--arg refundSpkHash=@alice` on such a parameter is the hash of @alice's address script, and `spkhash(@alice)` says so on any `byte[32]`.
+- Spend map: a path a signed reading opens reads "anyone holding a reading signed by verifier", not "anyone who knows the secret behind reading signed by verifier".
+- README: the web page section matches the page as hardened after the Nov 28 probe: the visitor's address comes from `X-Real-IP` only, and the limits per visitor and per network are listed.
+
 ## Tool 0.17.3 (library 0.10.2)
 
 From a run on a four-file stateful project: three paths stayed unexplored for reasons that had nothing to do with the contract. Each fix has a regression test on a neutral contract (`tests/search_reach.rs`) that fails on 0.17.2.

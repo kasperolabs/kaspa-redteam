@@ -63,7 +63,7 @@ pub fn replay_file(path: &std::path::Path) -> Result<ReplayResult> {
     let num = |k: &str| repro.get(k).and_then(|x| x.as_u64()).ok_or_else(|| anyhow!("missing {k}"));
     let judge = Judge::new();
     let tx_id = tx.id().to_string();
-    let verdict = judge.verify(&Built { tx, entries }, num("pov_daa_score")?, num("past_median_time_ms")?);
+    let verdict = judge.verify(&Built { tx, entries, readings: vec![] }, num("pov_daa_score")?, num("past_median_time_ms")?);
     Ok(ReplayResult {
         id: v.get("id").and_then(|x| x.as_str()).unwrap_or("?").into(),
         path: v.get("spend_path").and_then(|x| x.as_str()).unwrap_or("?").into(),

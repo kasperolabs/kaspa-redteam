@@ -35,6 +35,9 @@ impl CovenantAttack for Orc04 {
                 ArgRecipe::DataSigOf { arg, hash, .. } => {
                     ArgRecipe::DataSigOf { key: KeyRef::Attacker, arg: *arg, hash: *hash }
                 }
+                // A message the script builds: the attacker holds this key, so
+                // it signs whatever digest each of its transactions asks for.
+                ArgRecipe::MsgSig { .. } => ArgRecipe::MsgSig { key: KeyRef::Attacker, digest: None },
                 other => other.clone(),
             });
             out.push(Attempt {

@@ -174,7 +174,7 @@ pub fn load_full(raw: &str, sources: &[&str]) -> Result<(BTreeMap<String, String
     let mut real = BTreeMap::new();
     for (name, ty) in &params {
         let Some(val) = out.get(name).cloned() else { continue };
-        if val.starts_with('@') {
+        if val.starts_with('@') || val.starts_with("spkhash(@") {
             continue;
         }
         real.insert(name.clone(), val.clone());
@@ -203,7 +203,7 @@ pub fn load_full(raw: &str, sources: &[&str]) -> Result<(BTreeMap<String, String
     notes.extend(picked_note);
     if !played.is_empty() {
         notes.push(format!(
-            "played by the tool, because a real value needs a secret it does not have: {}. It uses one it knows (a test key, or the hash of a test secret).",
+            "played by the tool, because a real value needs a secret or a script it does not have: {}. It uses one it knows (a test key, the hash of a test secret, or the address of a test key).",
             played.join(", ")
         ));
     }

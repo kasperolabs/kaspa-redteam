@@ -91,6 +91,20 @@ pub enum ArgRecipe {
         #[serde(serialize_with = "hex_ser")]
         digest: Vec<u8>,
     },
+    /// BIP340 data signature by `key` over a message the script builds itself
+    /// (`checkMsgSig(proof, blake2b(requestHash + resultHash + outpoint), verifier)`):
+    /// a signed reading with no message argument to hash. With no `digest`, the
+    /// tool asks the script: the input is run once with a placeholder, and the
+    /// signature is made over the 32 bytes the check compares it with, so it
+    /// follows the transaction (what the search needs, and what a signer holding
+    /// the key can always do). With a `digest`, it is the reading as its signer
+    /// made it for one transaction: a changed transaction keeps the same
+    /// signed digest, as a copy taken from the mempool would.
+    MsgSig {
+        key: KeyRef,
+        #[serde(serialize_with = "opt_hex_ser")]
+        digest: Option<Vec<u8>>,
+    },
     /// A `byte[]` argument carrying a transaction signature by `key` after a
     /// fixed prefix (a KCC-20 witness: path byte `0x00`, then the signature).
     SigBytes {
@@ -326,8 +340,21 @@ impl SpendPlan {
     }
     pub fn has_datasig_recipe(&self) -> bool {
         self.inputs.iter().any(
-            |i| matches!(i, InputSpec::Covenant { args, .. } if args.iter().any(|a| matches!(a, ArgRecipe::DataSigOf { .. }))),
+            |i| matches!(i, InputSpec::Covenant { args, .. } if args.iter().any(|a| matches!(a, ArgRecipe::DataSigOf { .. } | ArgRecipe::MsgSig { .. }))),
         )
+    }
+    /// The plan with every reading over an in-script message fixed to the
+    /// digest it was signed for in this transaction (see `ArgRecipe::MsgSig`).
+    pub fn with_readings(&self, fixed: &[(usize, usize, Vec<u8>)]) -> SpendPlan {
+        let mut p = self.clone();
+        for (i, a, d) in fixed {
+            if let Some(InputSpec::Covenant { args, .. }) = p.inputs.get_mut(*i) {
+                if let Some(ArgRecipe::MsgSig { digest, .. }) = args.get_mut(*a) {
+                    *digest = Some(d.clone());
+                }
+            }
+        }
+        p
     }
     pub fn first_target(&self) -> Option<usize> {
         self.inputs.iter().position(|i| i.is_target())
@@ -337,6 +364,9 @@ impl SpendPlan {
 pub struct Built {
     pub tx: Transaction,
     pub entries: Vec<UtxoEntry>,
+    /// Digests the scripts asked a reading to be signed over (`ArgRecipe::MsgSig`
+    /// with no digest of its own): input, argument, digest.
+    pub readings: Vec<(usize, usize, Vec<u8>)>,
 }
 
 pub struct Judge {
@@ -551,6 +581,8 @@ impl Judge {
         // hashed now and its script filled in afterwards.
         let reused = SigHashReusedValuesUnsync::new();
         let mut scripts: Vec<Option<Vec<u8>>> = Vec::with_capacity(plan.inputs.len());
+        // Readings over a message the script builds: input, argument, signer, placeholder.
+        let mut pending: Vec<(usize, usize, KeyRef, Vec<u8>)> = Vec::new();
         {
             let populated = PopulatedTransaction::new(&tx, entries.clone());
             for (i, spec) in plan.inputs.iter().enumerate() {
@@ -606,6 +638,21 @@ impl Judge {
                                             let m = secp256k1::Message::from_digest(d);
                                             ArtifactValue::Bytes(wallets.get(*key).keypair.sign_schnorr(m).as_ref().to_vec())
                                         }
+                                        ArgRecipe::MsgSig { key, digest: Some(digest) } => {
+                                            let mut d = [0u8; 32];
+                                            if digest.len() != 32 {
+                                                return Err(anyhow!("message digest is not 32 bytes"));
+                                            }
+                                            d.copy_from_slice(digest);
+                                            let m = secp256k1::Message::from_digest(d);
+                                            ArtifactValue::Bytes(wallets.get(*key).keypair.sign_schnorr(m).as_ref().to_vec())
+                                        }
+                                        // Signed below, once the script can say over what.
+                                        ArgRecipe::MsgSig { key, digest: None } => {
+                                            let ph = reading_placeholder(i, values.len());
+                                            pending.push((i, values.len(), *key, ph.clone()));
+                                            ArtifactValue::Bytes(ph)
+                                        }
                                         ArgRecipe::DataSigOf { key, arg, hash } => {
                                             let Some(ArgRecipe::Value(ArtifactValue::Bytes(m))) = args.get(*arg) else {
                                                 return Err(anyhow!("data signature points at a non-bytes argument"));
@@ -640,8 +687,36 @@ impl Judge {
                 input.signature_script = s;
             }
         }
+        // Readings over a message built inside the script: run the input with
+        // the placeholder in place, read the digest its signature check
+        // compares it with, sign that, and put the signature where the
+        // placeholder was (same length). A script stops at the first reading
+        // that fails, so each round settles at least one; a reading the script
+        // never reaches keeps its placeholder and the spend is rejected as built.
+        let mut readings: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+        for _ in 0..pending.len() {
+            let mut settled = false;
+            for (i, a, key, ph) in &pending {
+                if readings.iter().any(|(ri, ra, _)| ri == i && ra == a) {
+                    continue;
+                }
+                let Some(digest) = checked_digest(&tx, &entries, *i, ph) else { continue };
+                let mut d = [0u8; 32];
+                d.copy_from_slice(&digest);
+                let sig = wallets.get(*key).keypair.sign_schnorr(secp256k1::Message::from_digest(d));
+                let script = &mut tx.inputs[*i].signature_script;
+                if let Some(at) = script.windows(ph.len()).position(|w| w == ph.as_slice()) {
+                    script[at..at + 64].copy_from_slice(sig.as_ref());
+                    readings.push((*i, *a, digest));
+                    settled = true;
+                }
+            }
+            if !settled {
+                break;
+            }
+        }
         tx.finalize();
-        Ok(Built { tx, entries })
+        Ok(Built { tx, entries, readings })
     }
 
     /// Runs consensus validation on a built transaction.
@@ -713,6 +788,62 @@ fn fake_txid(i: usize) -> TransactionId {
 
 fn hex_ser<S: serde::Serializer>(v: &[u8], s: S) -> std::result::Result<S::Ok, S::Error> {
     s.serialize_str(&faster_hex::hex_string(v))
+}
+
+fn opt_hex_ser<S: serde::Serializer>(v: &Option<Vec<u8>>, s: S) -> std::result::Result<S::Ok, S::Error> {
+    match v {
+        Some(v) => s.serialize_str(&faster_hex::hex_string(v)),
+        None => s.serialize_none(),
+    }
+}
+
+/// 64 bytes standing where a reading's signature will go, different for every
+/// input and argument, so the script's own run shows which check reads it.
+fn reading_placeholder(input: usize, arg: usize) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut out = Sha256::digest(format!("kaspa-redteam/reading/{input}/{arg}/a").as_bytes()).to_vec();
+    out.extend_from_slice(&Sha256::digest(format!("kaspa-redteam/reading/{input}/{arg}/b").as_bytes()));
+    out
+}
+
+/// The 32-byte digest input `input`'s script checks the data signature `sig`
+/// against: the second operand of the `OpCheckSigFromStack` that reads it
+/// (signature, digest, key), taken from the engine's own execution log.
+fn checked_digest(tx: &Transaction, entries: &[UtxoEntry], input: usize, sig: &[u8]) -> Option<Vec<u8>> {
+    use kaspa_consensus_core::tx::VerifiableTransaction;
+    use kaspa_txscript::{EngineCtx, EngineFlags, TxScriptEngine, caches::Cache, covenants::CovenantsContext};
+    let populated = PopulatedTransaction::new(tx, entries.to_vec());
+    let cov = CovenantsContext::from_tx(&populated).ok()?;
+    let cache = Cache::new(64);
+    let reused = SigHashReusedValuesUnsync::new();
+    let ctx = EngineCtx::new(&cache).with_covenants_ctx(&cov).with_reused(&reused);
+    let flags = EngineFlags { sigop_script_units: kaspa_consensus_core::mass::Gram(1000).into() };
+    let (inp, entry) = populated.populated_inputs().nth(input)?;
+    let limit = inp.compute_commit.allowed_script_units();
+    let mut log: Vec<u8> = Vec::new();
+    {
+        let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(&populated, inp, input, entry, ctx, flags, limit)
+            .with_opcode_execution_log_buffer(&mut log);
+        let _ = vm.execute();
+    }
+    let want = format!("0x{}", faster_hex::hex_string(sig));
+    let text = String::from_utf8_lossy(&log);
+    for l in text.lines() {
+        let Some(rest) = l.strip_prefix("Executing opcode: OpCheckSigFromStack") else { continue };
+        // Not the ECDSA variant, whose name continues.
+        if !rest.starts_with(',') {
+            continue;
+        }
+        let Some(d) = rest.find("dstack:") else { continue };
+        let items: Vec<&str> = rest[d..].split('"').filter(|t| t.starts_with("0x")).collect();
+        let n = items.len();
+        if n >= 3 && items[n - 3] == want && items[n - 2].len() == 2 + 64 {
+            let mut out = vec![0u8; 32];
+            faster_hex::hex_decode(items[n - 2][2..].as_bytes(), &mut out).ok()?;
+            return Some(out);
+        }
+    }
+    None
 }
 
 fn spk_ser<S: serde::Serializer>(v: &ScriptPublicKey, s: S) -> std::result::Result<S::Ok, S::Error> {
